@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -75,13 +76,6 @@ export interface WeixinBridgeOptions {
   onLog?: (message: string) => void
 }
 
-interface PendingReqMeta {
-  botName: string
-  explicit: boolean
-  fromUserId: string
-  createdAt: number
-}
-
 function defaultRunOrca(args: string[], opts: { timeoutMs?: number } = {}): string {
   const extraPaths = [
     '/Applications/Orca.app/Contents/Resources/bin',
@@ -95,12 +89,16 @@ function defaultRunOrca(args: string[], opts: { timeoutMs?: number } = {}): stri
     ...process.env,
     PATH: `${extraPaths.join(':')}:${process.env.PATH || ''}`
   }
-  return execFileSync(resolveOrcaBin(), args, {
-    encoding: 'utf-8',
-    env,
-    timeout: opts.timeoutMs ?? 15_000,
-    stdio: ['ignore', 'pipe', 'pipe']
-  })
+  try {
+    return execFileSync(resolveOrcaBin(), args, {
+      encoding: 'utf-8', env, timeout: opts.timeoutMs ?? 15_000,
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+  } catch (error) {
+    const failure = error as { stdout?: string; status?: number }
+    if (args[0] === 'agent' && args[1] === 'wait' && failure.status === 2 && failure.stdout) return failure.stdout
+    throw new Error(`Orca ${args[0]} ${args[1]} failed (exit ${failure.status ?? 'unknown'})`)
+  }
 }
 
 function emptyQrState(): QrViewState {
@@ -154,7 +152,6 @@ export class WeixinBridgeService {
   private tokenExpired = false
   private lastError: string | null = null
   private daemonAbort: AbortController | null = null
-  private pendingReqs = new Map<string, PendingReqMeta>()
   private typingTimers = new Map<string, ReturnType<typeof setInterval>>()
 
   constructor(opts: WeixinBridgeOptions = {}) {
@@ -602,7 +599,6 @@ export class WeixinBridgeService {
 
     const snap = this.emit()
     void this.runUpdatesLoop(account, abort.signal)
-    void this.runOrcaReplyForwarder(account, abort.signal)
     return snap
   }
 
@@ -618,7 +614,6 @@ export class WeixinBridgeService {
       clearInterval(timer)
     }
     this.typingTimers.clear()
-    this.pendingReqs.clear()
 
     if (wasRunning && account?.botToken) {
       await notifyStop({
@@ -724,74 +719,55 @@ export class WeixinBridgeService {
   // Dispatch to Orca
   // -------------------------------------------------------------------------
 
-  private dispatchToOrca(opts: {
-    targetBot: string
-    entryBot: string
-    bodyFilePath: string
-    subject: string
-    routingMode: 'unified' | 'direct'
-  }): { isDirectEntry: boolean; requestId: string | null } {
-    const { targetBot, entryBot, bodyFilePath, subject, routingMode } = opts
-    const cfg = this.store.getConfig()
-    const fromArgs = process.env.ORCA_TERMINAL_HANDLE
-      ? []
-      : cfg.terminalHandle
-        ? ['--from', cfg.terminalHandle]
-        : []
-
-    let args: string[]
-    let isDirectEntry: boolean
-
-    if (routingMode === 'direct') {
-      isDirectEntry = true
-      args = [
-        'orchestration',
-        'send',
-        ...fromArgs,
-        '--to',
-        `bot:${targetBot}`,
-        '--chat',
-        DIRECT_SUBCHAT_TITLE,
-        '--type',
-        'question',
-        '--subject',
-        subject,
-        '--body-file',
-        bodyFilePath,
-        '--json'
-      ]
-    } else {
-      isDirectEntry = targetBot.toLowerCase() === entryBot.toLowerCase()
-      const msgType = isDirectEntry ? 'question' : 'handoff'
-      args = [
-        'orchestration',
-        'send',
-        ...fromArgs,
-        '--to',
-        `bot:${entryBot}`,
-        '--type',
-        msgType,
-        '--subject',
-        subject,
-        '--body-file',
-        bodyFilePath,
-        '--json'
-      ]
+  private async askChat(bot: string, direct: boolean, message: string, signal: AbortSignal): Promise<string> {
+    const chats = JSON.parse(this.runOrca(['bot', 'chats', '--bot', bot, '--json'])).result.chats as
+      { id: string; title: string; home: boolean; closed: boolean }[]
+    const matches = chats.filter(chat => !chat.closed && (direct ? chat.title === DIRECT_SUBCHAT_TITLE : chat.home))
+    if (matches.length !== 1 || !matches[0].id) throw new Error('未找到唯一的目标聊天')
+    const session = matches[0].id
+    const address = `orca_session_id:${session}`
+    const requestMarker = randomUUID()
+    const prompt = `${message}\n\n微信桥接回信格式：第一行原样输出下面的请求编号，第二行起写给发起人的完整答复。桥接器只转发第二行起的内容。\n${requestMarker}`
+    const send = JSON.parse(this.runOrca(['agent', 'send', address, prompt, '--json'])).result
+    if (send.status !== 'accepted' || send.receipt?.orcaSessionId !== session || !send.receipt.requestId) {
+      throw new Error('无法确认 Orca 已接受投递')
     }
-
-    const rawSend = this.runOrca(args)
-    let requestId: string | null = null
-    try {
-      const sendJson = JSON.parse(rawSend) as {
-        result?: { messageId?: string; id?: string }
-        messageId?: string
+    const requestId = send.receipt.requestId
+    const deadline = Date.now() + 15 * 60_000
+    while (!signal.aborted && Date.now() < deadline) {
+      const wait = JSON.parse(this.runOrca(['agent', 'wait', requestId, '--timeout', '1', '--json'])).result
+      if (wait?.requestId !== requestId || wait.orcaSessionId !== session) throw new Error('Orca 回执不匹配')
+      if (wait.status === 'timed_out') {
+        await sleep(1500, signal)
+        continue
       }
-      requestId = sendJson?.result?.messageId || sendJson?.result?.id || sendJson?.messageId || null
-    } catch {
-      const idMatch = rawSend.match(/messageId=(msg_[A-Za-z0-9_]+)/)
-      requestId = idMatch?.[1] || null
+      if (wait.status !== 'done' || wait.turn !== 'own' || wait.outcome !== 'success') {
+        throw new Error('Orca 未确认本条消息有独立且成功的答复')
+      }
+      const read = JSON.parse(this.runOrca(['agent', 'read', address, '--limit', '100', '--json'])).result
+      if (read.orcaSessionId !== session) throw new Error('Orca 回信会话不匹配')
+      const entries = read.entries as {kind: string; role?: string; text?: string; shortened?: boolean}[]
+      const prompts = entries.filter(entry => entry.kind === 'message' && entry.role === 'user' &&
+        !entry.shortened && entry.text === prompt)
+      if (prompts.length !== 1) throw new Error('未找到唯一的请求记录')
+      const start = entries.indexOf(prompts[0])
+      const following = entries.slice(start + 1)
+      const nextUser = following.findIndex(entry => entry.kind === 'message' && entry.role === 'user')
+      const turn = nextUser === -1 ? following : following.slice(0, nextUser)
+      const answers: string[] = []
+      for (const entry of turn) {
+        if (entry.kind !== 'message' || entry.role !== 'assistant' || !entry.text) continue
+        const [header, ...body] = entry.text.split(/\r?\n/)
+        if (header.trim() === requestMarker || header.trim() === `[微信回信 ${requestMarker}]`) {
+          if (entry.shortened) throw new Error('未找到完整的答复')
+          answers.push(body.join('\n').trim())
+        }
+      }
+      const answer = answers.length === 1 ? answers[0] : ''
+      if (!answer) throw new Error('未找到本条消息对应的完整答复')
+      return answer
     }
-    return { isDirectEntry, requestId }
+    throw new Error('等待 Orca 回复已停止或超时')
   }
 
   // -------------------------------------------------------------------------
@@ -855,7 +831,6 @@ export class WeixinBridgeService {
         consecutiveFailures = 0
         if (resp.get_updates_buf != null && resp.get_updates_buf !== '') {
           getUpdatesBuf = resp.get_updates_buf
-          this.store.saveSyncBuf(getUpdatesBuf)
         }
 
         for (const msg of resp.msgs ?? []) {
@@ -864,7 +839,7 @@ export class WeixinBridgeService {
           const msgId =
             msg.message_id ||
             msg.item_list?.find((i) => i.msg_id)?.msg_id ||
-            `${msg.seq}-${msg.create_time_ms}`
+            (msg.seq != null && msg.create_time_ms != null ? `${msg.seq}-${msg.create_time_ms}` : undefined)
           if (msgId && seenMsgIds.has(msgId)) continue
           if (msgId) {
             seenMsgIds.add(msgId)
@@ -878,15 +853,7 @@ export class WeixinBridgeService {
           if (!fromUserId) continue
 
           // Strict security: lock allowFrom exclusively to the bound ownerUserId
-          if (account.ownerUserId && fromUserId !== account.ownerUserId) {
-            this.log(`Ignoring message from unauthorized sender: ${maskUserId(fromUserId)}`)
-            continue
-          }
-          if (!account.ownerUserId) {
-            account.ownerUserId = fromUserId
-            this.store.saveAccount(account)
-            this.emit()
-          }
+          if (!account.ownerUserId || fromUserId !== account.ownerUserId || !msg.context_token) continue
 
           if (msg.context_token) {
             this.store.setContextToken(fromUserId, msg.context_token)
@@ -993,6 +960,8 @@ export class WeixinBridgeService {
             continue
           }
 
+          const deliveryKey = msgId ? `wx:${account.accountId}:${msgId}` : null
+          if (deliveryKey && this.store.getDeliveredReqs()[deliveryKey]) continue
           const tickets = this.store.getTypingTickets()
           if (!tickets[fromUserId]) {
             const cfgResp = await getConfig({
@@ -1011,115 +980,51 @@ export class WeixinBridgeService {
             this.startTypingKeeper(baseUrl, token, fromUserId, tickets[fromUserId])
           }
 
-          const isDirectMode = cfg.routingMode === 'direct'
-          const isDirectEntry = isDirectMode || targetBot.toLowerCase() === entryBot.toLowerCase()
-          const timeStr = new Date(msg.create_time_ms || Date.now()).toLocaleString('zh-CN', {
-            timeZone: 'Asia/Shanghai'
-          })
-
-          let lines: string[]
-          if (isDirectEntry) {
-            lines = [
-              `📱 **微信消息**（${timeStr}）`,
-              ...(quoteSummary ? [`> 引用：${quoteSummary}`] : []),
-              ...(downloaded.length > 0
-                ? [
-                    '附件：\n' +
-                      downloaded
-                        .map((d) => `- [${d.kind}] ${d.path}${d.fileName ? ` (${d.fileName})` : ''}`)
-                        .join('\n')
-                  ]
-                : []),
-              '',
-              effectiveText || '（请查看上方附件路径）',
-              '',
-              '---',
-              `_说明：直接在本窗口输出完整回答，桥接进程会自动回传到主人微信；如需发送图片/文件附件，请执行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <文件> --file <附件路径>\`。_`
-            ]
-          } else {
-            const fwdFile = this.store.filePath(`fwd-${Date.now()}.txt`)
-            const fwdBody = [
-              quoteSummary ? `[引用内容] ${quoteSummary}\n` : '',
-              downloaded.length > 0
-                ? `[微信附件路径]\n${downloaded.map((d) => `- ${d.path}`).join('\n')}\n`
-                : '',
-              effectiveText || '请查看上方附件并回答。'
-            ]
-              .filter(Boolean)
-              .join('\n')
-            this.store.ensureDirs()
-            fs.writeFileSync(fwdFile, fwdBody, { encoding: 'utf-8', mode: 0o600 })
-
-            const subjectShort = effectiveText ? `微信: ${effectiveText.slice(0, 32)}` : '微信附件提问'
-            lines = [
-              `📱 **微信指定 @${targetBot}**（${timeStr}）`,
-              ...(quoteSummary ? [`> 引用：${quoteSummary}`] : []),
-              '',
-              effectiveText || '（附件消息）',
-              '',
-              '---',
-              '**转发与回传步骤**：',
-              `1. 立即执行以下命令将问题转交 **${targetBot}**：`,
-              `   \`orca orchestration send --to "bot:${targetBot}" --type question --subject ${JSON.stringify(subjectShort)} --body-file "${fwdFile}"\``,
-              `   然后本轮直接回复一句：“已转交 **${targetBot}** 处理，等待回复…”即可结束本轮。`,
-              `2. 当 **${targetBot}** 回复唤醒你后：提取其回复正文，在最前面加上 \`【${targetBot}】\\n\` 写入临时文件，运行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <临时文件>\` 发回主人微信。`
-            ]
-          }
-
-          const msgFile = this.store.filePath(`inbound-prompt-${Date.now()}.txt`)
-          this.store.ensureDirs()
-          fs.writeFileSync(msgFile, lines.join('\n'), { encoding: 'utf-8', mode: 0o600 })
+          const direct = cfg.routingMode === 'direct'
+          const recipient = direct ? targetBot : entryBot
+          const prompt = [
+            '📱 微信消息',
+            ...(quoteSummary ? [`引用：${quoteSummary}`] : []),
+            ...downloaded.map(file => `附件：${file.path}`),
+            effectiveText || '请查看附件。',
+            `如需回传附件，可使用 ${this.cliPath} 的 send --file 命令。`,
+            ...(!direct && targetBot !== entryBot ? [`请向 ${targetBot} 咨询，再汇总答复。`] : [])
+          ].join('\n')
+          let transmitting = false
           try {
-            const { requestId } = this.dispatchToOrca({
-              targetBot,
-              entryBot,
-              bodyFilePath: msgFile,
-              routingMode: cfg.routingMode,
-              subject: effectiveText
-                ? `微信${isDirectEntry ? '' : `(@${targetBot})`}: ${effectiveText.slice(0, 32)}`
-                : '微信附件消息'
-            })
-            if (isDirectEntry && requestId) {
-              this.pendingReqs.set(requestId, {
-                botName: targetBot,
-                explicit: routeInfo.explicit,
-                fromUserId,
-                createdAt: Date.now()
-              })
-            }
             this.store.appendActivity({
-              timestamp: Date.now(),
-              direction: 'inbound',
-              botName: targetBot,
-              snippet: (effectiveText || `[${downloaded.length} 个附件]`).slice(0, 80),
-              status: 'ok'
+              timestamp: Date.now(), direction: 'inbound', botName: targetBot,
+              snippet: (effectiveText || `[${downloaded.length} 个附件]`).slice(0, 80), status: 'ok'
             })
             this.emit()
-          } catch (err) {
-            this.log(`Dispatch to Orca failed: ${String(err)}`)
-            await this.stopTypingNow(baseUrl, token, fromUserId)
-            this.store.appendActivity({
-              timestamp: Date.now(),
-              direction: 'inbound',
-              botName: targetBot,
-              snippet: `投递失败: ${String(err).slice(0, 60)}`,
-              status: 'error'
-            })
-            this.emit()
+            const body = await this.askChat(recipient, direct, prompt, signal)
+            if (signal.aborted) return
+            const bound = this.store.getAccount()
+            if (bound?.ownerUserId !== fromUserId || bound.botToken !== token || bound.accountId !== account.accountId) continue
+            const reply = routeInfo.explicit || targetBot !== entryBot ? `【${targetBot}】\n${body}` : body
+            if (deliveryKey) this.store.markDeliveredReq(deliveryKey)
+            transmitting = true
             await sendText({
-              baseUrl,
-              token,
-              to: fromUserId,
-              text: `⚠️ 本地投递到 Orca (${targetBot}) 失败：${String(err)}`,
-              contextToken: msg.context_token,
-              fetchFn: this.fetchFn
-            }).catch(() => {})
+              baseUrl, token, to: fromUserId, text: reply, contextToken: msg.context_token, fetchFn: this.fetchFn
+            })
+            this.store.appendActivity({
+              timestamp: Date.now(), direction: 'outbound', botName: targetBot, snippet: body.slice(0, 80), status: 'ok'
+            })
+          } catch (err) {
+            if (signal.aborted) return
+            const detail = err instanceof Error && /^(Orca |未找到|无法确认|等待 Orca)/.test(err.message)
+              ? err.message.split('\n')[0].slice(0, 80) : '桥接接口异常'
+            this.log(`回传失败：${detail}`)
+            this.store.appendActivity({
+              timestamp: Date.now(), direction: 'system', botName: targetBot,
+              snippet: transmitting ? '微信发送结果未确认' : detail, status: 'error'
+            })
           } finally {
-            try {
-              fs.unlinkSync(msgFile)
-            } catch {}
+            if (!signal.aborted) await this.stopTypingNow(baseUrl, token, fromUserId)
+            this.emit()
           }
         }
+        if (!signal.aborted && getUpdatesBuf) this.store.saveSyncBuf(getUpdatesBuf)
         if ((resp.msgs?.length ?? 0) === 0 && Date.now() - pollStartedAt < 100) {
           await sleep(100, signal)
         }
@@ -1130,92 +1035,6 @@ export class WeixinBridgeService {
         await sleep(consecutiveFailures >= 3 ? 30_000 : 2_000, signal)
         if (consecutiveFailures >= 3) consecutiveFailures = 0
       }
-    }
-  }
-
-  // -------------------------------------------------------------------------
-  // Orca Reply Forwarder Loop
-  // -------------------------------------------------------------------------
-
-  private async runOrcaReplyForwarder(account: AccountRecord, signal: AbortSignal): Promise<void> {
-    const baseUrl = account.baseUrl || DEFAULT_BASE_URL
-    const token = account.botToken
-
-    while (!signal.aborted && this.running) {
-      try {
-        const raw = this.runOrca(['orchestration', 'check', '--json', '--full'], { timeoutMs: 8_000 })
-        const parsed = JSON.parse(raw) as {
-          result?: { messages?: Record<string, unknown>[]; delivery?: { messages?: Record<string, unknown>[] } }
-          messages?: Record<string, unknown>[]
-        }
-        const messages =
-          parsed?.result?.messages || parsed?.result?.delivery?.messages || parsed?.messages || []
-
-        for (const m of messages) {
-          let payloadObj: { requestId?: string; botAnswer?: { from?: string } } | null = null
-          if (typeof m.payload === 'string') {
-            try {
-              payloadObj = JSON.parse(m.payload) as {
-                requestId?: string
-                botAnswer?: { from?: string }
-              }
-            } catch {}
-          } else if (m.payload && typeof m.payload === 'object') {
-            payloadObj = m.payload as { requestId?: string; botAnswer?: { from?: string } }
-          }
-
-          const reqId = payloadObj?.requestId || String(m.thread_id || '')
-          const botFrom = payloadObj?.botAnswer?.from || ''
-          const bodyText = String(m.body || '').trim()
-
-          if (!bodyText || bodyText === 'NO_REPLY') continue
-          if (bodyText.includes('ended its turn without a reply')) continue
-
-          const delivered = this.store.getDeliveredReqs()
-          if (reqId && delivered[reqId]) {
-            this.pendingReqs.delete(reqId)
-            continue
-          }
-
-          const reqMeta = reqId ? this.pendingReqs.get(reqId) : null
-          if (!payloadObj?.botAnswer && !reqMeta) continue
-
-          const latestAccount = this.store.getAccount()
-          const toUserId = reqMeta?.fromUserId || latestAccount?.ownerUserId || account.ownerUserId
-          if (!toUserId) continue
-
-          const contextToken = this.store.getContextTokens()[toUserId]
-          const cfg = this.store.getConfig()
-          const entryBot = resolveEntryBotName(this.bots, cfg.entryBot)
-          const label = botFrom || reqMeta?.botName || ''
-          const showPrefix =
-            Boolean(label) && (Boolean(reqMeta?.explicit) || label.toLowerCase() !== entryBot.toLowerCase())
-          const finalReply = showPrefix ? `【${label}】\n${bodyText}` : bodyText
-
-          await sendText({
-            baseUrl,
-            token,
-            to: toUserId,
-            text: finalReply,
-            contextToken,
-            fetchFn: this.fetchFn
-          })
-          await this.stopTypingNow(baseUrl, token, toUserId)
-          if (reqId) {
-            this.store.markDeliveredReq(reqId)
-            this.pendingReqs.delete(reqId)
-          }
-          this.store.appendActivity({
-            timestamp: Date.now(),
-            direction: 'outbound',
-            botName: label || entryBot,
-            snippet: bodyText.slice(0, 80),
-            status: 'ok'
-          })
-          this.emit()
-        }
-      } catch {}
-      await sleep(1500, signal)
     }
   }
 }
