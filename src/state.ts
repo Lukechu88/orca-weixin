@@ -16,6 +16,19 @@ export interface PersistedBridgeConfig extends BridgeConfigView {
   terminalHandle?: string
 }
 
+export interface PendingReqMeta {
+  botName: string
+  explicit: boolean
+  fromUserId: string
+  createdAt: number
+}
+
+export interface PendingReqEntry extends PendingReqMeta {
+  requestId: string
+}
+
+const REQ_TTL_MS = 24 * 3600_000
+
 export function resolveDefaultStateDir(): string {
   if (process.env.ORCA_WEIXIN_STATE_DIR?.trim()) {
     return path.resolve(process.env.ORCA_WEIXIN_STATE_DIR.trim())
@@ -85,6 +98,7 @@ export class StateStore {
     this.deleteFile('context-tokens.json')
     this.deleteFile('typing-tickets.json')
     this.deleteFile('typing-active.json')
+    this.deleteFile('pending-reqs.json')
   }
 
   getConfig(): PersistedBridgeConfig {
@@ -142,11 +156,51 @@ export class StateStore {
   markDeliveredReq(reqId: string): void {
     const delivered = this.getDeliveredReqs()
     delivered[reqId] = Date.now()
-    const cutoff = Date.now() - 24 * 3600_000
+    const cutoff = Date.now() - REQ_TTL_MS
     for (const k of Object.keys(delivered)) {
       if (delivered[k] < cutoff) delete delivered[k]
     }
     this.writeJsonSecure('delivered-reqs.json', delivered)
+    this.removePendingReq(reqId)
+  }
+
+  getPendingReqs(): Record<string, PendingReqMeta> {
+    const raw = this.readJson<Record<string, PendingReqMeta>>('pending-reqs.json', {})
+    if (!raw || typeof raw !== 'object') return {}
+    const delivered = this.getDeliveredReqs()
+    const cutoff = Date.now() - REQ_TTL_MS
+    const active: Record<string, PendingReqMeta> = {}
+    for (const [reqId, meta] of Object.entries(raw)) {
+      if (!reqId || !meta || typeof meta !== 'object') continue
+      if (delivered[reqId]) continue
+      if (typeof meta.createdAt === 'number' && meta.createdAt < cutoff) continue
+      active[reqId] = {
+        botName: String(meta.botName || ''),
+        explicit: Boolean(meta.explicit),
+        fromUserId: String(meta.fromUserId || ''),
+        createdAt: typeof meta.createdAt === 'number' ? meta.createdAt : Date.now()
+      }
+    }
+    return active
+  }
+
+  setPendingReq(reqId: string, meta: PendingReqMeta): void {
+    if (!reqId) return
+    const pending = this.getPendingReqs()
+    pending[reqId] = meta
+    this.writeJsonSecure('pending-reqs.json', pending)
+  }
+
+  removePendingReq(reqId: string): void {
+    if (!reqId) return
+    const raw = this.readJson<Record<string, PendingReqMeta>>('pending-reqs.json', {})
+    if (!raw || !(reqId in raw)) return
+    delete raw[reqId]
+    this.writeJsonSecure('pending-reqs.json', raw)
+  }
+
+  clearPendingReqs(): void {
+    this.deleteFile('pending-reqs.json')
   }
 
   getActivity(limit = 20): ActivityEntry[] {

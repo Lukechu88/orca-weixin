@@ -39,6 +39,10 @@
       {
         "id": "weixin.stop",
         "title": "WeChat ClawBot: Stop Listener"
+      },
+      {
+        "id": "weixin.drain",
+        "title": "WeChat ClawBot: Drain & Stop for Upgrade"
       }
     ],
     "statusBarItems": [

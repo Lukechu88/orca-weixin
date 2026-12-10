@@ -162,8 +162,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     return bridge.stop()
   })
 
+  orca.panels.handle('weixin.daemon.drain', async (input) => {
+    return bridge.drain({ timeoutMs: input?.timeoutMs })
+  })
+
   orca.panels.handle('weixin.daemon.restart', async () => {
     return bridge.restart()
+  })
+
+  orca.panels.handle('weixin.pending', async () => {
+    return {
+      pending: bridge.getPendingRequests(),
+      pendingReqsFile: bridge.store.filePath('pending-reqs.json')
+    }
   })
 
   orca.panels.handle('weixin.account.logout', async () => {
@@ -195,10 +206,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.commands.register('weixin.status', async () => {
     bridge.refreshBots()
     const snap = bridge.getSnapshot()
+    const pendingCount = bridge.getPendingRequests().length
+    const pendingSuffix = pendingCount > 0 ? `, pending=${pendingCount}` : ''
     const label = snap.running
-      ? `WeChat ClawBot 已连接 · 监听中 (botId=${snap.botId}, defaultBot=${snap.config.defaultBot})`
+      ? `WeChat ClawBot 已连接 · 监听中 (botId=${snap.botId}, defaultBot=${snap.config.defaultBot}${pendingSuffix})`
       : snap.bound
-        ? `WeChat ClawBot 已绑定 · 已停止 (botId=${snap.botId})`
+        ? `WeChat ClawBot 已绑定 · 已停止 (botId=${snap.botId}${pendingSuffix})`
         : 'WeChat ClawBot 未绑定微信，请打开右侧 WeChat ClawBot 面板扫码连接。'
     void orca.host
       .call('notifications.show', {
@@ -216,7 +229,25 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.commands.register('weixin.stop', async () => {
     await bridge.stop()
-    return 'WeChat ClawBot listener stopped.'
+    const remaining = bridge.getPendingRequests().length
+    return remaining > 0
+      ? `WeChat ClawBot listener stopped (${remaining} pending reply request(s) preserved in ${bridge.store.filePath('pending-reqs.json')}).`
+      : 'WeChat ClawBot listener stopped.'
+  })
+
+  orca.commands.register('weixin.drain', async () => {
+    const res = await bridge.drain({ timeoutMs: 15_000 })
+    const summary =
+      res.remainingPending.length > 0
+        ? `WeChat ClawBot drained & stopped (${res.remainingPending.length} pending request(s) preserved in ${res.pendingReqsFile} for resume after upgrade).`
+        : 'WeChat ClawBot drained & stopped cleanly (0 pending replies; binding & cursor preserved).'
+    void orca.host
+      .call('notifications.show', {
+        title: 'WeChat ClawBot',
+        body: summary
+      })
+      .catch(() => {})
+    return summary
   })
 
   // Respect explicit autoStart setting ONLY when bound in ~/.orca-weixin/account.json.

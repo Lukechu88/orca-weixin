@@ -79,6 +79,20 @@ export interface ConfigUpdateInput {
   autoStart?: boolean
 }
 
+export interface PendingReplyInfo {
+  requestId: string
+  botName: string
+  explicit: boolean
+  fromUserId: string
+  createdAt: number
+}
+
+export interface DrainResponse {
+  snapshot: WeixinSnapshot
+  remainingPending: PendingReplyInfo[]
+  pendingReqsFile: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     'weixin.snapshot': { output: WeixinSnapshot }
@@ -88,7 +102,9 @@ declare module 'orca' {
     'weixin.qr.cancel': { output: WeixinSnapshot }
     'weixin.daemon.start': { output: WeixinSnapshot }
     'weixin.daemon.stop': { output: WeixinSnapshot }
+    'weixin.daemon.drain': { input?: { timeoutMs?: number }; output: DrainResponse }
     'weixin.daemon.restart': { output: WeixinSnapshot }
+    'weixin.pending': { output: { pending: PendingReplyInfo[]; pendingReqsFile: string } }
     'weixin.account.logout': { output: WeixinSnapshot }
     'weixin.config.update': { input: ConfigUpdateInput; output: WeixinSnapshot }
     'weixin.activity.clear': { output: WeixinSnapshot }

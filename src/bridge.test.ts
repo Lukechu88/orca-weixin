@@ -508,3 +508,153 @@ test('dispatch failure writes errors.log, notifies WeChat with readable reason, 
     }
   })
 })
+
+test('drain() waits for loops, flushes ready replies, preserves binding/cursor/pending-reqs across same-binding upgrade', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-drain-upgrade-'))
+    const sentWeixin: string[] = []
+    let sendSeq = 0
+    let polls = 0
+    let answerSecondReady = false
+
+    const makeBridge = () =>
+      new WeixinBridgeService({
+        stateDir: root,
+        runOrca(args) {
+          if (args[0] === 'bot' && args[1] === 'list') {
+            return JSON.stringify({ result: { bots: [{ id: 'b1', name: 'Entry', agent: 'antigravity' }] } })
+          }
+          if (args[0] === 'terminal' && args[1] === 'list') {
+            return JSON.stringify({
+              result: { terminals: [{ handle: 'term_bridge', title: 'WeChat Bridge', connected: true }] }
+            })
+          }
+          if (args[0] === 'orchestration' && args[1] === 'send') {
+            sendSeq += 1
+            return JSON.stringify({ result: { messageId: `msg_upgrade_${sendSeq}` } })
+          }
+          if (args[0] === 'orchestration' && args[1] === 'inbox') {
+            const messages: Record<string, unknown>[] = [
+              // First request is ready to be drained before shutdown
+              {
+                id: 'ans_1',
+                type: 'status',
+                thread_id: 'msg_upgrade_1',
+                from_handle: 'bot:Entry',
+                body: 'reply-before-upgrade',
+                payload: JSON.stringify({ requestId: 'msg_upgrade_1', botAnswer: { from: 'Entry' } })
+              }
+            ]
+            // Second request finishes only AFTER the upgraded worker starts
+            if (answerSecondReady) {
+              messages.push({
+                id: 'ans_2',
+                type: 'status',
+                thread_id: 'msg_upgrade_2',
+                from_handle: 'bot:Entry',
+                body: 'reply-after-upgrade',
+                payload: JSON.stringify({ requestId: 'msg_upgrade_2', botAnswer: { from: 'Entry' } })
+              })
+            }
+            return JSON.stringify({ result: { messages } })
+          }
+          throw new Error(`Unexpected orca command: ${args.join(' ')}`)
+        },
+        async fetchFn(url, init) {
+          if (String(url).endsWith('/getupdates')) {
+            if (polls === 0) {
+              polls++
+              return Response.json({
+                get_updates_buf: 'cursor-after-batch-1',
+                msgs: [
+                  {
+                    message_id: 'u1',
+                    from_user_id: 'owner',
+                    message_type: 1,
+                    context_token: 'ctx-u1',
+                    item_list: [{ type: 1, text_item: { text: 'q1' } }]
+                  },
+                  {
+                    message_id: 'u2',
+                    from_user_id: 'owner',
+                    message_type: 1,
+                    context_token: 'ctx-u2',
+                    item_list: [{ type: 1, text_item: { text: 'q2' } }]
+                  }
+                ]
+              })
+            }
+            // Subsequent long-poll waits until aborted by stop()/drain()
+            return await new Promise<Response>((_, reject) => {
+              const sig = init?.signal
+              if (sig?.aborted) {
+                reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+                return
+              }
+              sig?.addEventListener(
+                'abort',
+                () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+                { once: true }
+              )
+            })
+          }
+          if (String(url).endsWith('/sendmessage')) {
+            const { msg } = JSON.parse(String(init?.body))
+            sentWeixin.push(msg.item_list[0].text_item.text)
+          }
+          return Response.json({ ret: 0 })
+        }
+      })
+
+    const bridge1 = makeBridge()
+    let bridge2: WeixinBridgeService | null = null
+    try {
+      bridge1.store.saveAccount({
+        accountId: 'acc-upgrade',
+        botToken: 'tok-upgrade',
+        ownerUserId: 'owner',
+        baseUrl: 'https://example.invalid',
+        cdnBaseUrl: '',
+        savedAt: ''
+      })
+      bridge1.store.saveConfig({ routingMode: 'unified', entryBot: 'Entry', defaultBot: 'Entry' })
+
+      await bridge1.start()
+      const waitDispatch = Date.now() + 2000
+      while (sendSeq < 2 && Date.now() < waitDispatch) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.equal(sendSeq, 2)
+
+      // Drain and stop worker #1: msg_upgrade_1 should be flushed before exit,
+      // while msg_upgrade_2 stays persisted in pending-reqs.json alongside binding & cursor.
+      const drainRes = await bridge1.drain({ timeoutMs: 120, pollIntervalMs: 50 })
+      assert.equal(drainRes.snapshot.running, false)
+      assert.deepEqual(sentWeixin, ['reply-before-upgrade'])
+      assert.equal(drainRes.remainingPending.length, 1)
+      assert.equal(drainRes.remainingPending[0].requestId, 'msg_upgrade_2')
+      assert.equal(bridge1.store.getSyncBuf(), 'cursor-after-batch-1')
+      assert.equal(bridge1.store.getAccount()?.botToken, 'tok-upgrade')
+      assert.ok(fs.existsSync(drainRes.pendingReqsFile))
+
+      // Simulate same-binding upgrade: start a brand-new worker instance against the same stateDir
+      answerSecondReady = true
+      bridge2 = makeBridge()
+      assert.equal(bridge2.getPendingRequests().length, 1)
+      await bridge2.start()
+
+      const waitResume = Date.now() + 2000
+      while ((sentWeixin.length < 2 || bridge2.getPendingRequests().length > 0) && Date.now() < waitResume) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+
+      assert.deepEqual(sentWeixin, ['reply-before-upgrade', 'reply-after-upgrade'])
+      assert.equal(bridge2.getPendingRequests().length, 0)
+    } finally {
+      await bridge1.dispose()
+      if (bridge2) await bridge2.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+

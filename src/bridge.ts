@@ -37,7 +37,7 @@ import {
   resolveDefaultBotName,
   resolveEntryBotName
 } from './routing'
-import { StateStore, type AccountRecord } from './state'
+import { StateStore, type AccountRecord, type PendingReqEntry, type PendingReqMeta } from './state'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = path.resolve(__dirname, '..')
@@ -77,11 +77,15 @@ export interface WeixinBridgeOptions {
   onLog?: (message: string) => void
 }
 
-interface PendingReqMeta {
-  botName: string
-  explicit: boolean
-  fromUserId: string
-  createdAt: number
+export interface StopBridgeOptions {
+  drainTimeoutMs?: number
+  pollIntervalMs?: number
+}
+
+export interface DrainBridgeResult {
+  snapshot: WeixinSnapshot
+  remainingPending: PendingReqEntry[]
+  pendingReqsFile: string
 }
 
 function defaultRunOrca(args: string[], opts: { timeoutMs?: number } = {}): string {
@@ -238,7 +242,11 @@ export class WeixinBridgeService {
   private running = false
   private tokenExpired = false
   private lastError: string | null = null
-  private daemonAbort: AbortController | null = null
+  private updatesAbort: AbortController | null = null
+  private forwarderAbort: AbortController | null = null
+  private updatesTask: Promise<void> | null = null
+  private forwarderTask: Promise<void> | null = null
+  private stopPromise: Promise<WeixinSnapshot> | null = null
   private pendingReqs = new Map<string, PendingReqMeta>()
   private terminals: OrcaTerminalInfo[] = []
   private terminalsAt = 0
@@ -813,7 +821,33 @@ export class WeixinBridgeService {
   // Listener Daemon Lifecycle
   // -------------------------------------------------------------------------
 
+  /** Inspect currently tracked pending replies (persisted across stop/upgrade). */
+  getPendingRequests(): PendingReqEntry[] {
+    const delivered = this.store.getDeliveredReqs()
+    const merged = new Map<string, PendingReqMeta>()
+    for (const [reqId, meta] of Object.entries(this.store.getPendingReqs())) {
+      if (!delivered[reqId]) merged.set(reqId, meta)
+    }
+    for (const [reqId, meta] of this.pendingReqs.entries()) {
+      if (!delivered[reqId]) merged.set(reqId, meta)
+    }
+    return [...merged.entries()]
+      .map(([requestId, meta]) => ({ requestId, ...meta }))
+      .sort((a, b) => a.createdAt - b.createdAt)
+  }
+
+  private trackPendingReq(reqId: string, meta: PendingReqMeta): void {
+    this.pendingReqs.set(reqId, meta)
+    this.store.setPendingReq(reqId, meta)
+  }
+
+  private untrackPendingReq(reqId: string): void {
+    this.pendingReqs.delete(reqId)
+    this.store.removePendingReq(reqId)
+  }
+
   async start(): Promise<WeixinSnapshot> {
+    if (this.stopPromise) await this.stopPromise
     const account = this.store.getAccount()
     if (!account?.botToken) {
       this.lastError = '尚未绑定微信 ClawBot，请先生成二维码扫码登录'
@@ -825,13 +859,21 @@ export class WeixinBridgeService {
     this.tokenExpired = false
     this.refreshBots()
 
+    // Reload any pending replies persisted before a stop or same-binding upgrade.
+    this.pendingReqs.clear()
+    for (const [reqId, meta] of Object.entries(this.store.getPendingReqs())) {
+      this.pendingReqs.set(reqId, meta)
+    }
+
     const baseUrl = account.baseUrl || DEFAULT_BASE_URL
     await notifyStart({ baseUrl, token: account.botToken, fetchFn: this.fetchFn }).catch((err) => {
       this.log(`notifyStart warning: ${String(err)}`)
     })
 
-    const abort = new AbortController()
-    this.daemonAbort = abort
+    const updatesAbort = new AbortController()
+    const forwarderAbort = new AbortController()
+    this.updatesAbort = updatesAbort
+    this.forwarderAbort = forwarderAbort
     this.running = true
 
     this.store.appendActivity({
@@ -843,40 +885,102 @@ export class WeixinBridgeService {
     })
 
     const snap = this.emit()
-    void this.runUpdatesLoop(account, abort.signal)
-    void this.runOrcaReplyForwarder(account, abort.signal)
+    this.updatesTask = this.runUpdatesLoop(account, updatesAbort.signal)
+    this.forwarderTask = this.runOrcaReplyForwarder(account, forwarderAbort.signal)
     return snap
   }
 
-  async stop(): Promise<WeixinSnapshot> {
-    const wasRunning = this.running
-    const account = this.store.getAccount()
-    this.running = false
-    if (this.daemonAbort) {
-      this.daemonAbort.abort()
-      this.daemonAbort = null
-    }
-    for (const timer of this.typingTimers.values()) {
-      clearInterval(timer)
-    }
-    this.typingTimers.clear()
-    this.pendingReqs.clear()
+  async stop(opts: StopBridgeOptions = {}): Promise<WeixinSnapshot> {
+    if (this.stopPromise) return this.stopPromise
 
-    if (wasRunning && account?.botToken) {
-      await notifyStop({
-        baseUrl: account.baseUrl || DEFAULT_BASE_URL,
-        token: account.botToken,
-        fetchFn: this.fetchFn
-      }).catch(() => {})
-      this.store.appendActivity({
-        timestamp: Date.now(),
-        direction: 'system',
-        botName: 'Listener',
-        snippet: '已停止微信消息监听',
-        status: 'ok'
-      })
+    const runStop = async (): Promise<WeixinSnapshot> => {
+      const wasRunning = this.running
+      const account = this.store.getAccount()
+      this.running = false
+
+      // 1. Stop polling new WeChat updates and wait for any in-flight batch + sync-buf save to finish.
+      if (this.updatesAbort) {
+        this.updatesAbort.abort()
+        this.updatesAbort = null
+      }
+      if (this.updatesTask) {
+        await this.updatesTask.catch(() => {})
+        this.updatesTask = null
+      }
+
+      // 2. Stop the background reply forwarder loop and wait for any in-flight forward to exit.
+      if (this.forwarderAbort) {
+        this.forwarderAbort.abort()
+        this.forwarderAbort = null
+      }
+      if (this.forwarderTask) {
+        await this.forwarderTask.catch(() => {})
+        this.forwarderTask = null
+      }
+
+      // 3. Flush ready replies already in orchestration inbox before shutting down.
+      //    Unfinished requests stay persisted in pending-reqs.json so a same-binding restart/upgrade
+      //    can seamlessly pick them up.
+      if (wasRunning && account?.botToken && this.pendingReqs.size > 0) {
+        await this.pollOrcaInboxOnce(account)
+        const drainTimeoutMs = Math.max(0, opts.drainTimeoutMs ?? 0)
+        if (drainTimeoutMs > 0 && this.pendingReqs.size > 0) {
+          const pollIntervalMs = Math.max(50, opts.pollIntervalMs ?? 500)
+          const deadline = Date.now() + drainTimeoutMs
+          while (this.pendingReqs.size > 0 && Date.now() < deadline) {
+            const waitMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()))
+            if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs))
+            await this.pollOrcaInboxOnce(account)
+          }
+        }
+      }
+
+      for (const timer of this.typingTimers.values()) {
+        clearInterval(timer)
+      }
+      this.typingTimers.clear()
+
+      if (wasRunning && account?.botToken) {
+        await notifyStop({
+          baseUrl: account.baseUrl || DEFAULT_BASE_URL,
+          token: account.botToken,
+          fetchFn: this.fetchFn
+        }).catch(() => {})
+        const remaining = this.getPendingRequests().length
+        this.store.appendActivity({
+          timestamp: Date.now(),
+          direction: 'system',
+          botName: 'Listener',
+          snippet:
+            remaining > 0
+              ? `已停止微信消息监听（保留 ${remaining} 条待回传请求，重启后继续转发）`
+              : '已停止微信消息监听',
+          status: 'ok'
+        })
+      }
+      return this.emit()
     }
-    return this.emit()
+
+    this.stopPromise = runStop().finally(() => {
+      this.stopPromise = null
+    })
+    return this.stopPromise
+  }
+
+  /**
+   * Gracefully stop accepting new WeChat updates, drain pending replies up to `timeoutMs`,
+   * wait for both loops to exit, and return any still-pending requests preserved on disk.
+   */
+  async drain(opts: { timeoutMs?: number; pollIntervalMs?: number } = {}): Promise<DrainBridgeResult> {
+    const snapshot = await this.stop({
+      drainTimeoutMs: opts.timeoutMs ?? 15_000,
+      pollIntervalMs: opts.pollIntervalMs
+    })
+    return {
+      snapshot,
+      remainingPending: this.getPendingRequests(),
+      pendingReqsFile: this.store.filePath('pending-reqs.json')
+    }
   }
 
   async restart(): Promise<WeixinSnapshot> {
@@ -887,6 +991,7 @@ export class WeixinBridgeService {
   async logout(): Promise<WeixinSnapshot> {
     this.cancelQrInternal()
     await this.stop()
+    this.pendingReqs.clear()
     this.store.clearAccount()
     this.tokenExpired = false
     this.lastError = null
@@ -1131,13 +1236,10 @@ export class WeixinBridgeService {
         }
 
         consecutiveFailures = 0
-        if (resp.get_updates_buf != null && resp.get_updates_buf !== '') {
-          getUpdatesBuf = resp.get_updates_buf
-          this.store.saveSyncBuf(getUpdatesBuf)
-        }
+        const nextUpdatesBuf =
+          resp.get_updates_buf != null && resp.get_updates_buf !== '' ? resp.get_updates_buf : null
 
         for (const msg of resp.msgs ?? []) {
-          if (signal.aborted) break
           if (msg.message_type === MessageType.BOT) continue
           const msgId =
             msg.message_id ||
@@ -1378,7 +1480,7 @@ export class WeixinBridgeService {
                 : '微信附件消息'
             })
             if (requestId) {
-              this.pendingReqs.set(requestId, {
+              this.trackPendingReq(requestId, {
                 botName: targetBot,
                 explicit: routeInfo.explicit,
                 fromUserId,
@@ -1425,6 +1527,11 @@ export class WeixinBridgeService {
             } catch {}
           }
         }
+        if (nextUpdatesBuf !== null) {
+          getUpdatesBuf = nextUpdatesBuf
+          this.store.saveSyncBuf(getUpdatesBuf)
+        }
+        if (signal.aborted) break
         if ((resp.msgs?.length ?? 0) === 0 && Date.now() - pollStartedAt < 100) {
           await sleep(100, signal)
         }
@@ -1442,107 +1549,114 @@ export class WeixinBridgeService {
   // Orca Reply Forwarder Loop
   // -------------------------------------------------------------------------
 
-  private async runOrcaReplyForwarder(account: AccountRecord, signal: AbortSignal): Promise<void> {
+  private async pollOrcaInboxOnce(account: AccountRecord): Promise<number> {
     const baseUrl = account.baseUrl || DEFAULT_BASE_URL
     const token = account.botToken
+    let forwarded = 0
 
-    while (!signal.aborted && this.running) {
-      try {
-        // Read every mailbox on this Orca: a plugin worker has no terminal identity, and the
-        // terminal used as sender may be gone by the time the bot answers. Replies are matched
-        // back to the request this bridge issued, so other agents' mail is ignored below.
-        const raw = this.runOrca(
-          ['orchestration', 'inbox', '--json', '--full', '--limit', '80'],
-          { timeoutMs: 10_000 }
-        )
-        const parsed = JSON.parse(raw) as {
-          result?: { messages?: Record<string, unknown>[]; delivery?: { messages?: Record<string, unknown>[] } }
-          messages?: Record<string, unknown>[]
-        }
-        const messages =
-          parsed?.result?.messages || parsed?.result?.delivery?.messages || parsed?.messages || []
+    try {
+      // Read every mailbox on this Orca: a plugin worker has no terminal identity, and the
+      // terminal used as sender may be gone by the time the bot answers. Replies are matched
+      // back to the request this bridge issued, so other agents' mail is ignored below.
+      const raw = this.runOrca(
+        ['orchestration', 'inbox', '--json', '--full', '--limit', '80'],
+        { timeoutMs: 10_000 }
+      )
+      const parsed = JSON.parse(raw) as {
+        result?: { messages?: Record<string, unknown>[]; delivery?: { messages?: Record<string, unknown>[] } }
+        messages?: Record<string, unknown>[]
+      }
+      const messages =
+        parsed?.result?.messages || parsed?.result?.delivery?.messages || parsed?.messages || []
 
-        for (const m of messages) {
-          let payloadObj: {
-            requestId?: string
-            botAnswer?: { from?: string }
-            botRequest?: unknown
-          } | null = null
-          if (typeof m.payload === 'string') {
-            try {
-              payloadObj = JSON.parse(m.payload) as {
-                requestId?: string
-                botAnswer?: { from?: string }
-                botRequest?: unknown
-              }
-            } catch {}
-          } else if (m.payload && typeof m.payload === 'object') {
-            payloadObj = m.payload as {
+      for (const m of messages) {
+        let payloadObj: {
+          requestId?: string
+          botAnswer?: { from?: string }
+          botRequest?: unknown
+        } | null = null
+        if (typeof m.payload === 'string') {
+          try {
+            payloadObj = JSON.parse(m.payload) as {
               requestId?: string
               botAnswer?: { from?: string }
               botRequest?: unknown
             }
+          } catch {}
+        } else if (m.payload && typeof m.payload === 'object') {
+          payloadObj = m.payload as {
+            requestId?: string
+            botAnswer?: { from?: string }
+            botRequest?: unknown
           }
-
-          const msgId = String(m.id || '')
-          const reqId = payloadObj?.requestId || String(m.thread_id || '')
-          const rawFrom = String((m as { from_handle?: unknown }).from_handle || '')
-          const botFrom =
-            payloadObj?.botAnswer?.from || (rawFrom.startsWith('bot:') ? rawFrom.slice(4) : '')
-          const bodyText = String(m.body || '').trim()
-
-          if (!bodyText || bodyText === 'NO_REPLY') continue
-          // Filter out Orca's synthetic fallback notices (old: "ended its turn without a reply",
-          // 1.4.300+: "ended its turn without answering your question, ...").
-          if (/\bended its turn without\b/i.test(bodyText)) continue
-          if (payloadObj?.botRequest || (msgId && msgId === reqId)) continue
-
-          // Only relay answers to a question this bridge asked; inbox spans every mailbox.
-          const reqMeta = reqId ? this.pendingReqs.get(reqId) : null
-          const answerLike = Boolean(payloadObj?.botAnswer) || String(m.type || '') === 'status'
-          if (!reqMeta || !answerLike) continue
-
-          const delivered = this.store.getDeliveredReqs()
-          if (reqId && delivered[reqId]) {
-            this.pendingReqs.delete(reqId)
-            continue
-          }
-
-          const latestAccount = this.store.getAccount()
-          const toUserId = reqMeta?.fromUserId || latestAccount?.ownerUserId || account.ownerUserId
-          if (!toUserId) continue
-
-          const contextToken = this.store.getContextTokens()[toUserId]
-          const cfg = this.store.getConfig()
-          const entryBot = resolveEntryBotName(this.bots, cfg.entryBot)
-          const label = botFrom || reqMeta?.botName || ''
-          const showPrefix =
-            Boolean(label) && (Boolean(reqMeta?.explicit) || label.toLowerCase() !== entryBot.toLowerCase())
-          const finalReply = showPrefix ? `【${label}】\n${bodyText}` : bodyText
-
-          await sendText({
-            baseUrl,
-            token,
-            to: toUserId,
-            text: finalReply,
-            contextToken,
-            fetchFn: this.fetchFn
-          })
-          await this.stopTypingNow(baseUrl, token, toUserId)
-          if (reqId) {
-            this.store.markDeliveredReq(reqId)
-            this.pendingReqs.delete(reqId)
-          }
-          this.store.appendActivity({
-            timestamp: Date.now(),
-            direction: 'outbound',
-            botName: label || entryBot,
-            snippet: bodyText.slice(0, 80),
-            status: 'ok'
-          })
-          this.emit()
         }
-      } catch {}
+
+        const msgId = String(m.id || '')
+        const reqId = payloadObj?.requestId || String(m.thread_id || '')
+        const rawFrom = String((m as { from_handle?: unknown }).from_handle || '')
+        const botFrom =
+          payloadObj?.botAnswer?.from || (rawFrom.startsWith('bot:') ? rawFrom.slice(4) : '')
+        const bodyText = String(m.body || '').trim()
+
+        if (!bodyText || bodyText === 'NO_REPLY') continue
+        // Filter out Orca's synthetic fallback notices (old: "ended its turn without a reply",
+        // 1.4.300+: "ended its turn without answering your question, ...").
+        if (/\bended its turn without\b/i.test(bodyText)) continue
+        if (payloadObj?.botRequest || (msgId && msgId === reqId)) continue
+
+        // Only relay answers to a question this bridge asked; inbox spans every mailbox.
+        const reqMeta = reqId ? this.pendingReqs.get(reqId) : null
+        const answerLike = Boolean(payloadObj?.botAnswer) || String(m.type || '') === 'status'
+        if (!reqMeta || !answerLike) continue
+
+        const delivered = this.store.getDeliveredReqs()
+        if (reqId && delivered[reqId]) {
+          this.untrackPendingReq(reqId)
+          continue
+        }
+
+        const latestAccount = this.store.getAccount()
+        const toUserId = reqMeta?.fromUserId || latestAccount?.ownerUserId || account.ownerUserId
+        if (!toUserId) continue
+
+        const contextToken = this.store.getContextTokens()[toUserId]
+        const cfg = this.store.getConfig()
+        const entryBot = resolveEntryBotName(this.bots, cfg.entryBot)
+        const label = botFrom || reqMeta?.botName || ''
+        const showPrefix =
+          Boolean(label) && (Boolean(reqMeta?.explicit) || label.toLowerCase() !== entryBot.toLowerCase())
+        const finalReply = showPrefix ? `【${label}】\n${bodyText}` : bodyText
+
+        await sendText({
+          baseUrl,
+          token,
+          to: toUserId,
+          text: finalReply,
+          contextToken,
+          fetchFn: this.fetchFn
+        })
+        await this.stopTypingNow(baseUrl, token, toUserId)
+        if (reqId) {
+          this.store.markDeliveredReq(reqId)
+          this.pendingReqs.delete(reqId)
+        }
+        forwarded += 1
+        this.store.appendActivity({
+          timestamp: Date.now(),
+          direction: 'outbound',
+          botName: label || entryBot,
+          snippet: bodyText.slice(0, 80),
+          status: 'ok'
+        })
+        this.emit()
+      }
+    } catch {}
+    return forwarded
+  }
+
+  private async runOrcaReplyForwarder(account: AccountRecord, signal: AbortSignal): Promise<void> {
+    while (!signal.aborted && this.running) {
+      await this.pollOrcaInboxOnce(account)
       await sleep(1500, signal)
     }
   }

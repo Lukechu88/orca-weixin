@@ -29,9 +29,11 @@ const STATE_DIR = process.env.ORCA_WEIXIN_STATE_DIR?.trim()
 
 const ACCOUNT_FILE = path.join(STATE_DIR, "account.json");
 const CONFIG_FILE = path.join(STATE_DIR, "config.json");
+const SYNC_BUF_FILE = path.join(STATE_DIR, "sync-buf.json");
 const CONTEXT_TOKENS_FILE = path.join(STATE_DIR, "context-tokens.json");
 const TYPING_TICKETS_FILE = path.join(STATE_DIR, "typing-tickets.json");
 const DELIVERED_REQS_FILE = path.join(STATE_DIR, "delivered-reqs.json");
+const PENDING_REQS_FILE = path.join(STATE_DIR, "pending-reqs.json");
 const ACTIVITY_FILE = path.join(STATE_DIR, "activity.json");
 
 const UploadMediaType = { IMAGE: 1, VIDEO: 2, FILE: 3 };
@@ -296,6 +298,11 @@ async function cmdSend(args) {
     const delivered = readJson(DELIVERED_REQS_FILE, {});
     delivered[reqId] = Date.now();
     writeJsonSecure(DELIVERED_REQS_FILE, delivered);
+    const pending = readJson(PENDING_REQS_FILE, {});
+    if (pending && reqId in pending) {
+      delete pending[reqId];
+      writeJsonSecure(PENDING_REQS_FILE, pending);
+    }
   }
 
   const baseUrl = account.baseUrl || DEFAULT_BASE_URL;
@@ -346,9 +353,33 @@ async function cmdSend(args) {
   console.log(`OK sent to ${to} (text=${Boolean(text.trim())}, files=${files.length})`);
 }
 
+function readActivePendingReqs() {
+  const raw = readJson(PENDING_REQS_FILE, {});
+  const delivered = readJson(DELIVERED_REQS_FILE, {});
+  const cutoff = Date.now() - 24 * 3600_000;
+  if (!raw || typeof raw !== "object") return [];
+  return Object.entries(raw)
+    .filter(([reqId, meta]) => {
+      if (!reqId || !meta || typeof meta !== "object") return false;
+      if (delivered?.[reqId]) return false;
+      if (typeof meta.createdAt === "number" && meta.createdAt < cutoff) return false;
+      return true;
+    })
+    .map(([requestId, meta]) => ({
+      requestId,
+      botName: String(meta.botName || ""),
+      explicit: Boolean(meta.explicit),
+      fromUserId: String(meta.fromUserId || ""),
+      createdAt: typeof meta.createdAt === "number" ? meta.createdAt : 0,
+    }))
+    .sort((a, b) => a.createdAt - b.createdAt);
+}
+
 function cmdStatus() {
   const account = readJson(ACCOUNT_FILE, null);
   const config = readJson(CONFIG_FILE, {});
+  const syncBuf = readJson(SYNC_BUF_FILE, {});
+  const pending = readActivePendingReqs();
   console.log(
     JSON.stringify(
       {
@@ -358,6 +389,9 @@ function cmdStatus() {
         ownerUserId: account?.ownerUserId || null,
         baseUrl: account?.baseUrl || DEFAULT_BASE_URL,
         savedAt: account?.savedAt || null,
+        syncBufPresent: Boolean(syncBuf?.get_updates_buf),
+        pendingCount: pending.length,
+        pendingReqsFile: PENDING_REQS_FILE,
         config,
       },
       null,
@@ -366,8 +400,26 @@ function cmdStatus() {
   );
 }
 
+function cmdPending() {
+  const syncBuf = readJson(SYNC_BUF_FILE, {});
+  const pending = readActivePendingReqs();
+  console.log(
+    JSON.stringify(
+      {
+        stateDir: STATE_DIR,
+        pendingReqsFile: PENDING_REQS_FILE,
+        syncBufPresent: Boolean(syncBuf?.get_updates_buf),
+        count: pending.length,
+        pending,
+      },
+      null,
+      2,
+    ),
+  );
+}
+
 function cmdLogout() {
-  for (const f of [ACCOUNT_FILE, CONTEXT_TOKENS_FILE, TYPING_TICKETS_FILE]) {
+  for (const f of [ACCOUNT_FILE, SYNC_BUF_FILE, CONTEXT_TOKENS_FILE, TYPING_TICKETS_FILE, PENDING_REQS_FILE]) {
     try {
       fs.unlinkSync(f);
     } catch {}
@@ -382,6 +434,7 @@ Usage:
   node bin/orca-weixin.mjs send --text-file <file> [--file <attachment>]... [--to <userId>] [--req <reqId>]
   node bin/orca-weixin.mjs send --text "<message>" [--file <attachment>]...
   node bin/orca-weixin.mjs status
+  node bin/orca-weixin.mjs pending
   node bin/orca-weixin.mjs logout
 `);
 }
@@ -392,6 +445,8 @@ async function main() {
     await cmdSend(rest);
   } else if (sub === "status") {
     cmdStatus();
+  } else if (sub === "pending") {
+    cmdPending();
   } else if (sub === "logout") {
     cmdLogout();
   } else {

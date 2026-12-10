@@ -59,6 +59,21 @@ orca orchestration send --from term_xxxx --to bot:你的Bot名 --type question \
   --subject "手动测试" --body-file /tmp/t.txt --json
 ```
 
+### 🔄 同绑定原地升级与排空（Safe Same-Binding Upgrade）
+
+所有绑定凭据、接收游标和待回传请求都保存在 `~/.orca-weixin/`，且普通停止/升级不会清空它们：
+- `account.json`：iLink 绑定凭据（仅执行 **退出绑定 / logout** 时才清除）
+- `sync-buf.json`：`get_updates_buf` 接收游标（在每批微信消息投递完成后原子落盘）
+- `pending-reqs.json`：尚未回传给微信的请求队列（`0600` 权限，24h 有效期；停止监听时不清空，重启/升级后自动恢复并继续转发）
+
+推荐升级步骤：
+1. 在 Orca 命令面板运行 **`WeChat ClawBot: Drain & Stop for Upgrade`**（或点击面板里的 **停止**）：插件会先停止拉取新的微信消息、等待当前批次投递与游标落盘、再对 `orchestration inbox` 做排空转发并等待两个后台循环完全退出。
+2. 如需检查或导出尚未完成的待回传请求，执行：
+   ```bash
+   node <pluginDir>/bin/orca-weixin.mjs pending
+   ```
+3. 升级/重装插件并重新启动监听，原有的绑定、接收游标及未完成的 `pending-reqs.json` 会自动无缝续传。
+
 ### 📦 一行命令安装
 
 ```bash
