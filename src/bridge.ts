@@ -49,8 +49,20 @@ const BRIDGE_TERMINAL_TITLE = 'WeChat Bridge'
 const BRIDGE_TERMINAL_COMMAND = 'while :; do sleep 3600; done'
 
 function resolveOrcaBin(): string {
-  if (process.env.ORCA_CLI_COMMAND?.trim()) {
-    return process.env.ORCA_CLI_COMMAND.trim()
+  // On Windows the Orca install root holds Orca.exe, which answers to the bare
+  // name 'orca' (case-insensitive). Spawning it resolves the subcommand as a
+  // module path and dies with MODULE_NOT_FOUND, so always use the real CLI.
+  if (process.platform === 'win32') {
+    const roots = [process.execPath, process.env.ORCA_APP_EXECUTABLE || '']
+    for (const root of roots) {
+      if (!root) continue
+      const packaged = path.join(path.dirname(root), 'resources', 'bin', 'orca.exe')
+      if (fs.existsSync(packaged)) return packaged
+    }
+  }
+  const configured = process.env.ORCA_CLI_COMMAND?.trim()
+  if (configured && path.isAbsolute(configured) && fs.existsSync(configured)) {
+    return configured
   }
   const candidates = [
     '/Applications/Orca.app/Contents/Resources/bin/orca',
@@ -61,7 +73,7 @@ function resolveOrcaBin(): string {
   for (const p of candidates) {
     if (p && fs.existsSync(p)) return p
   }
-  return 'orca'
+  return configured || 'orca'
 }
 
 export type RunOrcaFn = (args: string[], opts?: { timeoutMs?: number }) => string
@@ -99,7 +111,8 @@ function defaultRunOrca(args: string[], opts: { timeoutMs?: number } = {}): stri
   ]
   const env = {
     ...process.env,
-    PATH: `${extraPaths.join(':')}:${process.env.PATH || ''}`
+    // Windows separates PATH entries with ';', not ':'.
+    PATH: `${extraPaths.join(path.delimiter)}${path.delimiter}${process.env.PATH || ''}`
   }
   try {
     return execFileSync(resolveOrcaBin(), args, {
