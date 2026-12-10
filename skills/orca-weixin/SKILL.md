@@ -33,7 +33,7 @@ description: 通过本地 WeChat ClawBot (官方腾讯 iLink 协议) Orca 插件
 ## 消息路由与回复规范
 
 - **普通微信提问（统一入口模式直接由入口 Bot 回答，或直达子会话模式）**：
-  直接在本对话窗口输出完整回答即可，插件 Worker 会自动将你的回答分段推回主人微信并取消「正在输入」状态，无需重复调用 `send`（除非你需要额外附带 `--file` 图片/文件；若手动使用 `--req <reqId>` 发送，Worker 会自动去重避免重复发送）。
+  请务必使用 `orca orchestration reply --id <本消息id> --body <回答>`（多行内容可先写入临时文件再用 `--body-file`）回传给发起方，插件 Worker 会自动将你的回答分段推回主人微信并取消「正在输入」状态，无需重复调用 `send`（除非你需要额外附带 `--file` 图片/文件；若手动使用 `--req <reqId>` 发送，Worker 会自动去重避免重复发送）。
 - **统一入口模式下的跨 Bot 转发（如 `@codex` / `@grok` / `@antigravity`）**：
   1. 执行提示中给出的 `orca orchestration send --to "bot:<目标Bot>" --type question ...` 命令，本轮简短回复「已转交 `<目标Bot>` 处理…」。
   2. 目标 Bot 回复唤醒你后，在回复开头加上 `【<目标Bot>】\n` 写入临时文件，调用 `node <pluginDir>/bin/orca-weixin.mjs send --text-file <临时文件>` 推回主人微信。

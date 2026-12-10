@@ -242,6 +242,7 @@ export class WeixinBridgeService {
   private pendingReqs = new Map<string, PendingReqMeta>()
   private terminals: OrcaTerminalInfo[] = []
   private terminalsAt = 0
+  private terminalsLoaded = false
   private lastSenderCreateAt = 0
   private typingTimers = new Map<string, ReturnType<typeof setInterval>>()
 
@@ -344,7 +345,7 @@ export class WeixinBridgeService {
 
   /** Live Orca terminals, cached briefly: orchestration needs one as the sender. */
   listTerminals(force = false): OrcaTerminalInfo[] {
-    if (!force && Date.now() - this.terminalsAt < 5_000) return this.terminals
+    if (!force && this.terminalsLoaded && Date.now() - this.terminalsAt < 5_000) return this.terminals
     try {
       const raw = this.runOrca(['terminal', 'list', '--json'], { timeoutMs: 8_000 })
       const parsed = JSON.parse(raw) as {
@@ -357,12 +358,14 @@ export class WeixinBridgeService {
           .map((t) => ({
             handle: String(t.handle ?? ''),
             title: String(t.title ?? ''),
-            connected: t.connected !== false
+            connected: t.connected !== false && t.orphaned !== true
           }))
           .filter((t) => t.handle.startsWith('term_'))
         this.terminalsAt = Date.now()
+        this.terminalsLoaded = true
       }
     } catch (err) {
+      this.terminalsLoaded = false
       this.writeErrorLog('terminalList', err)
       this.log(`terminal list skipped: ${describeOrcaFailure(err)}`)
     }
@@ -372,7 +375,8 @@ export class WeixinBridgeService {
   /**
    * Orchestration refuses a command with no calling terminal (`no_active_sender_terminal`).
    * A plugin worker has no ORCA_TERMINAL_HANDLE, so resolve one explicitly: env → configured
-   * handle → a terminal titled like a bridge (wechat/weixin/claw/bridge).
+   * handle (must be live & connected when terminal list succeeds) → a connected terminal titled
+   * like a bridge (wechat/weixin/claw/bridge).
    */
   resolveSenderHandle(force = false): SenderHandleResolution {
     const envHandle = process.env.ORCA_TERMINAL_HANDLE?.trim()
@@ -380,8 +384,12 @@ export class WeixinBridgeService {
     const configured = this.store.getConfig().terminalHandle?.trim()
     const terminals = this.listTerminals(force)
     if (configured) {
-      const live = terminals.find((t) => t.handle === configured)
-      if (live || terminals.length === 0) return { handle: configured, source: 'config', terminals }
+      if (!this.terminalsLoaded) {
+        // `orca terminal list` failed transiently; trust the configured handle as best-effort.
+        return { handle: configured, source: 'config', terminals }
+      }
+      const live = terminals.find((t) => t.handle === configured && t.connected)
+      if (live) return { handle: configured, source: 'config', terminals }
     }
     const byTitle = terminals.find((t) => t.connected && /wechat|weixin|claw|bridge/i.test(t.title))
     if (byTitle) return { handle: byTitle.handle, source: 'auto', terminals }
@@ -434,6 +442,7 @@ export class WeixinBridgeService {
         this.store.saveConfig({ terminalHandle: handle })
         this.terminals = []
         this.terminalsAt = 0
+        this.terminalsLoaded = false
         this.log(`created bridge terminal ${handle} as the orchestration sender`)
         return handle
       }
@@ -957,6 +966,44 @@ export class WeixinBridgeService {
   // Dispatch to Orca
   // -------------------------------------------------------------------------
 
+  /**
+   * Resolve the `--chat` argument for `direct` mode on a target bot.
+   * Orca 1.4.300+ accepts `<chat_id>` or `new` (titled from `--subject`) rather than a title string.
+   * Reuse an existing open subchat titled `微信 ClawBot` when present; otherwise pass `new` with
+   * `--subject "微信 ClawBot"` so Orca creates one automatically. Falls back to the literal title
+   * if `orca bot chats` is unavailable on older Orca builds.
+   */
+  private resolveDirectChatTarget(targetBot: string): { chatArg: string; isNew: boolean } {
+    try {
+      const raw = this.runOrca(['bot', 'chats', '--bot', targetBot, '--json'], { timeoutMs: 8_000 })
+      const parsed = JSON.parse(raw) as {
+        result?: { chats?: Record<string, unknown>[] }
+        chats?: Record<string, unknown>[]
+      }
+      const chats = parsed?.result?.chats ?? parsed?.chats
+      if (Array.isArray(chats)) {
+        const matching = chats
+          .filter(
+            (c) =>
+              c &&
+              typeof c.id === 'string' &&
+              c.id.trim() !== '' &&
+              c.closed !== true &&
+              String(c.title ?? '') === DIRECT_SUBCHAT_TITLE
+          )
+          .sort((a, b) => Number(b.lastActivityAt ?? 0) - Number(a.lastActivityAt ?? 0))
+        if (matching.length > 0) {
+          return { chatArg: String(matching[0].id), isNew: false }
+        }
+        return { chatArg: 'new', isNew: true }
+      }
+    } catch (err) {
+      this.writeErrorLog('botChats', err, { targetBot })
+      this.log(`bot chats lookup skipped for ${targetBot}: ${describeOrcaFailure(err, { bot: targetBot })}`)
+    }
+    return { chatArg: DIRECT_SUBCHAT_TITLE, isNew: false }
+  }
+
   private dispatchToOrca(opts: {
     targetBot: string
     entryBot: string
@@ -965,7 +1012,6 @@ export class WeixinBridgeService {
     routingMode: 'unified' | 'direct'
   }): { isDirectEntry: boolean; requestId: string | null } {
     const { targetBot, entryBot, bodyFilePath, subject, routingMode } = opts
-    const cfg = this.store.getConfig()
     const fromArgs = process.env.ORCA_TERMINAL_HANDLE?.trim()
       ? []
       : ['--from', this.requireSenderHandle()]
@@ -975,6 +1021,7 @@ export class WeixinBridgeService {
 
     if (routingMode === 'direct') {
       isDirectEntry = true
+      const { chatArg, isNew } = this.resolveDirectChatTarget(targetBot)
       args = [
         'orchestration',
         'send',
@@ -982,11 +1029,11 @@ export class WeixinBridgeService {
         '--to',
         `bot:${targetBot}`,
         '--chat',
-        DIRECT_SUBCHAT_TITLE,
+        chatArg,
         '--type',
         'question',
         '--subject',
-        subject,
+        isNew ? DIRECT_SUBCHAT_TITLE : subject,
         '--body-file',
         bodyFilePath,
         '--json'
@@ -1285,7 +1332,7 @@ export class WeixinBridgeService {
               effectiveText || '（请查看上方附件路径）',
               '',
               '---',
-              `_说明：直接在本窗口输出完整回答，桥接进程会自动回传到主人微信；如需发送图片/文件附件，请执行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <文件> --file <附件路径>\`。_`
+              `_说明：请务必使用 \`orca orchestration reply --id <本消息id> --body <回答>\`（多行内容可先写临时文件再用 \`--body-file\`）回传给发起方，桥接进程会自动推送到主人微信；如需发送图片/文件附件，请执行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <文件> --file <附件路径>\`。_`
             ]
           } else {
             const fwdFile = this.store.filePath(`fwd-${Date.now()}.txt`)
@@ -1312,7 +1359,7 @@ export class WeixinBridgeService {
               '**转发与回传步骤**：',
               `1. 立即执行以下命令将问题转交 **${targetBot}**：`,
               `   \`orca orchestration send --to "bot:${targetBot}" --type question --subject ${JSON.stringify(subjectShort)} --body-file "${fwdFile}"\``,
-              `   然后本轮直接回复一句：“已转交 **${targetBot}** 处理，等待回复…”即可结束本轮。`,
+              `   然后本轮使用 \`orca orchestration reply --id <本消息id> --body "已转交 **${targetBot}** 处理，等待回复…"\` 回复即可结束本轮。`,
               `2. 当 **${targetBot}** 回复唤醒你后：提取其回复正文，在最前面加上 \`【${targetBot}】\\n\` 写入临时文件，运行 \`node "${this.cliPath}" send --to "${fromUserId}" --text-file <临时文件>\` 发回主人微信。`
             ]
           }
@@ -1416,18 +1463,28 @@ export class WeixinBridgeService {
           parsed?.result?.messages || parsed?.result?.delivery?.messages || parsed?.messages || []
 
         for (const m of messages) {
-          let payloadObj: { requestId?: string; botAnswer?: { from?: string } } | null = null
+          let payloadObj: {
+            requestId?: string
+            botAnswer?: { from?: string }
+            botRequest?: unknown
+          } | null = null
           if (typeof m.payload === 'string') {
             try {
               payloadObj = JSON.parse(m.payload) as {
                 requestId?: string
                 botAnswer?: { from?: string }
+                botRequest?: unknown
               }
             } catch {}
           } else if (m.payload && typeof m.payload === 'object') {
-            payloadObj = m.payload as { requestId?: string; botAnswer?: { from?: string } }
+            payloadObj = m.payload as {
+              requestId?: string
+              botAnswer?: { from?: string }
+              botRequest?: unknown
+            }
           }
 
+          const msgId = String(m.id || '')
           const reqId = payloadObj?.requestId || String(m.thread_id || '')
           const rawFrom = String((m as { from_handle?: unknown }).from_handle || '')
           const botFrom =
@@ -1435,7 +1492,10 @@ export class WeixinBridgeService {
           const bodyText = String(m.body || '').trim()
 
           if (!bodyText || bodyText === 'NO_REPLY') continue
-          if (bodyText.includes('ended its turn without a reply')) continue
+          // Filter out Orca's synthetic fallback notices (old: "ended its turn without a reply",
+          // 1.4.300+: "ended its turn without answering your question, ...").
+          if (/\bended its turn without\b/i.test(bodyText)) continue
+          if (payloadObj?.botRequest || (msgId && msgId === reqId)) continue
 
           // Only relay answers to a question this bridge asked; inbox spans every mailbox.
           const reqMeta = reqId ? this.pendingReqs.get(reqId) : null
