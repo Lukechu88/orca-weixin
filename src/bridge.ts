@@ -38,6 +38,7 @@ import {
   resolveEntryBotName
 } from './routing'
 import { StateStore, type AccountRecord, type PendingReqEntry, type PendingReqMeta } from './state'
+import { orcaBinCandidates } from './orca-bin'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = path.resolve(__dirname, '..')
@@ -49,19 +50,14 @@ const BRIDGE_TERMINAL_TITLE = 'WeChat Bridge'
 const BRIDGE_TERMINAL_COMMAND = 'while :; do sleep 3600; done'
 
 function resolveOrcaBin(): string {
-  if (process.env.ORCA_CLI_COMMAND?.trim()) {
-    return process.env.ORCA_CLI_COMMAND.trim()
+  const configured = process.env.ORCA_CLI_COMMAND?.trim()
+  if (configured && (configured === 'orca' || configured === 'orca.exe' || fs.existsSync(configured))) {
+    return configured
   }
-  const candidates = [
-    '/Applications/Orca.app/Contents/Resources/bin/orca',
-    path.join(process.env.HOME || '', '.local', 'bin', 'orca'),
-    '/opt/homebrew/bin/orca',
-    '/usr/local/bin/orca'
-  ]
-  for (const p of candidates) {
-    if (p && fs.existsSync(p)) return p
+  for (const p of orcaBinCandidates()) {
+    if (fs.existsSync(p)) return p
   }
-  return 'orca'
+  return process.platform === 'win32' ? 'orca.exe' : 'orca'
 }
 
 export type RunOrcaFn = (args: string[], opts?: { timeoutMs?: number }) => string
@@ -89,17 +85,19 @@ export interface DrainBridgeResult {
 }
 
 function defaultRunOrca(args: string[], opts: { timeoutMs?: number } = {}): string {
-  const extraPaths = [
-    '/Applications/Orca.app/Contents/Resources/bin',
-    path.join(process.env.HOME || '', '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    '/usr/bin',
-    '/bin'
-  ]
+  const extraPaths = process.platform === 'win32'
+    ? []
+    : [
+        '/Applications/Orca.app/Contents/Resources/bin',
+        path.join(process.env.HOME || '', '.local', 'bin'),
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        '/usr/bin',
+        '/bin'
+      ]
   const env = {
     ...process.env,
-    PATH: `${extraPaths.join(':')}:${process.env.PATH || ''}`
+    PATH: [...extraPaths, process.env.PATH || ''].filter(Boolean).join(path.delimiter)
   }
   try {
     return execFileSync(resolveOrcaBin(), args, {
