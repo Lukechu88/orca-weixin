@@ -46,7 +46,13 @@ const DEFAULT_CLI_PATH = path.join(PLUGIN_ROOT, 'bin', 'orca-weixin.mjs')
 
 const DIRECT_SUBCHAT_TITLE = '微信 ClawBot'
 const BRIDGE_TERMINAL_TITLE = 'WeChat Bridge'
-const BRIDGE_TERMINAL_COMMAND = 'while :; do sleep 3600; done'
+// The bridge terminal only has to stay alive; it runs no bridge logic. Windows
+// terminals start in PowerShell, where the bash form below is a ParserError and
+// leaves the terminal looking connected while running nothing.
+const BRIDGE_TERMINAL_COMMAND =
+  process.platform === 'win32'
+    ? 'while ($true) { Start-Sleep -Seconds 3600 }'
+    : 'while :; do sleep 3600; done'
 
 function resolveOrcaBin(): string {
   // On Windows the Orca install root holds Orca.exe, which answers to the bare
