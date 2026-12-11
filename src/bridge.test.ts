@@ -2,7 +2,13 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { assert, test } from 'orca/testing'
-import { WeixinBridgeService, describeOrcaFailure } from './bridge'
+import {
+  WeixinBridgeService,
+  buildOrcaEnv,
+  describeOrcaFailure,
+  resolveBridgeTerminalCommand,
+  resolveOrcaBin
+} from './bridge'
 
 function withUnsetTerminalHandle<T>(fn: () => Promise<T> | T): Promise<T> | T {
   const prev = process.env.ORCA_TERMINAL_HANDLE
@@ -34,6 +40,102 @@ test('describeOrcaFailure translates known Orca CLI failures into actionable Chi
   assert.match(describeOrcaFailure(new Error('spawn orca ENOENT')), /找不到 orca/)
   assert.match(describeOrcaFailure(new Error('connect ECONNREFUSED')), /连不上 Orca 主进程/)
   assert.equal(describeOrcaFailure(new Error('Error: Command failed: orca\nsomething broke')), 'something broke')
+})
+
+test('resolveOrcaBin, buildOrcaEnv, and resolveBridgeTerminalCommand handle Windows and POSIX correctly', () => {
+  const winRootCli = 'C:\\Users\\Jacky\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe'
+  const winCustomCli = 'D:\\CustomOrca\\bin\\orca.exe'
+  const winPortableCli = 'E:\\Portable\\Orca\\resources\\bin\\orca.exe'
+  const winProgFilesCli = 'C:\\Program Files\\Orca\\resources\\bin\\orca.exe'
+
+  // Windows: resolves sibling resources\bin\orca.exe from process.execPath even when ORCA_CLI_COMMAND is bare "orca"
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'win32',
+      execPath: 'C:\\Users\\Jacky\\AppData\\Local\\Programs\\orca\\Orca.exe',
+      env: { ORCA_CLI_COMMAND: 'orca' },
+      existsSync: (p) => p === winRootCli
+    }),
+    winRootCli
+  )
+
+  // Windows: explicit existing absolute ORCA_CLI_COMMAND takes precedence
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'win32',
+      execPath: 'C:\\Users\\Jacky\\AppData\\Local\\Programs\\orca\\Orca.exe',
+      env: { ORCA_CLI_COMMAND: winCustomCli },
+      existsSync: (p) => p === winCustomCli || p === winRootCli
+    }),
+    winCustomCli
+  )
+
+  // Windows: ORCA_APP_EXECUTABLE resolves portable install when running under standalone node.exe
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'win32',
+      execPath: 'C:\\Program Files\\nodejs\\node.exe',
+      env: { ORCA_APP_EXECUTABLE: 'E:\\Portable\\Orca\\Orca.exe' },
+      existsSync: (p) => p === winPortableCli
+    }),
+    winPortableCli
+  )
+
+  // Windows: falls back to %LOCALAPPDATA% and %ProgramFiles% when execPath is standalone node.exe
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'win32',
+      execPath: 'C:\\Program Files\\nodejs\\node.exe',
+      env: { LOCALAPPDATA: 'C:\\Users\\Jacky\\AppData\\Local', ProgramFiles: 'C:\\Program Files' },
+      existsSync: (p) => p === winProgFilesCli
+    }),
+    winProgFilesCli
+  )
+
+  // POSIX: resolves macOS bundle CLI and ignores empty HOME (never checks relative .local/bin/orca)
+  const checkedPosix: string[] = []
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'darwin',
+      execPath: '/Applications/Orca.app/Contents/MacOS/Orca',
+      env: { HOME: '' },
+      existsSync: (p) => {
+        checkedPosix.push(p)
+        return p === '/opt/homebrew/bin/orca'
+      }
+    }),
+    '/opt/homebrew/bin/orca'
+  )
+  assert.ok(checkedPosix.every((p) => p.startsWith('/')), 'POSIX candidates must all be absolute')
+
+  // Windows PATH env: preserves existing mixed-case Path key (no duplicate PATH), uses ';', no POSIX entries
+  const winEnv = buildOrcaEnv({
+    platform: 'win32',
+    env: { Path: 'C:\\Windows\\System32;C:\\Windows' },
+    orcaBin: winRootCli
+  })
+  assert.equal(Object.keys(winEnv).filter((k) => k.toLowerCase() === 'path').length, 1)
+  assert.equal(
+    winEnv.Path,
+    'C:\\Users\\Jacky\\AppData\\Local\\Programs\\orca\\resources\\bin;C:\\Windows\\System32;C:\\Windows'
+  )
+  assert.equal(winEnv.PATH, undefined)
+
+  // POSIX PATH env: uses ':' and deduplicates orcaBin dir
+  const posixEnv = buildOrcaEnv({
+    platform: 'darwin',
+    env: { HOME: '/Users/luke', PATH: '/usr/bin:/bin' },
+    orcaBin: '/Applications/Orca.app/Contents/Resources/bin/orca'
+  })
+  assert.equal(
+    posixEnv.PATH,
+    '/Applications/Orca.app/Contents/Resources/bin:/Users/luke/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/bin:/bin'
+  )
+
+  // Bridge terminal keepalive command per platform
+  assert.equal(resolveBridgeTerminalCommand('win32'), 'while ($true) { Start-Sleep -Seconds 3600 }')
+  assert.equal(resolveBridgeTerminalCommand('darwin'), 'while :; do sleep 3600; done')
+  assert.equal(resolveBridgeTerminalCommand('linux'), 'while :; do sleep 3600; done')
 })
 
 test('resolveSenderHandle enforces env -> live connected config -> bridge title -> none (including empty terminal list)', () => {

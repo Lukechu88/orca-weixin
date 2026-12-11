@@ -49,37 +49,110 @@ const BRIDGE_TERMINAL_TITLE = 'WeChat Bridge'
 // The bridge terminal only has to stay alive; it runs no bridge logic. Windows
 // terminals start in PowerShell, where the bash form below is a ParserError and
 // leaves the terminal looking connected while running nothing.
-const BRIDGE_TERMINAL_COMMAND =
-  process.platform === 'win32'
+export function resolveBridgeTerminalCommand(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'win32'
     ? 'while ($true) { Start-Sleep -Seconds 3600 }'
     : 'while :; do sleep 3600; done'
+}
 
-function resolveOrcaBin(): string {
-  // On Windows the Orca install root holds Orca.exe, which answers to the bare
-  // name 'orca' (case-insensitive). Spawning it resolves the subcommand as a
-  // module path and dies with MODULE_NOT_FOUND, so always use the real CLI.
-  if (process.platform === 'win32') {
-    const roots = [process.execPath, process.env.ORCA_APP_EXECUTABLE || '']
-    for (const root of roots) {
-      if (!root) continue
-      const packaged = path.join(path.dirname(root), 'resources', 'bin', 'orca.exe')
-      if (fs.existsSync(packaged)) return packaged
-    }
-  }
-  const configured = process.env.ORCA_CLI_COMMAND?.trim()
-  if (configured && path.isAbsolute(configured) && fs.existsSync(configured)) {
+const BRIDGE_TERMINAL_COMMAND = resolveBridgeTerminalCommand()
+
+export interface ResolveOrcaBinOptions {
+  platform?: NodeJS.Platform
+  execPath?: string
+  env?: NodeJS.ProcessEnv
+  existsSync?: (p: string) => boolean
+}
+
+export function resolveOrcaBin(opts: ResolveOrcaBinOptions = {}): string {
+  const platform = opts.platform ?? process.platform
+  const execPath = opts.execPath ?? process.execPath
+  const env = opts.env ?? process.env
+  const exists = opts.existsSync ?? fs.existsSync
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
+
+  // Honor an explicit absolute override first; bare names (like 'orca') are skipped
+  // here so Windows cannot accidentally hit Orca.exe in the install root.
+  const configured = env.ORCA_CLI_COMMAND?.trim()
+  if (configured && pathMod.isAbsolute(configured) && exists(configured)) {
     return configured
   }
-  const candidates = [
+
+  // On Windows the Orca install root holds Orca.exe, which answers to the bare
+  // name 'orca' (case-insensitive). Spawning it resolves the subcommand as a
+  // module path and dies with MODULE_NOT_FOUND, so always resolve the real CLI.
+  if (platform === 'win32') {
+    const winCandidates: string[] = []
+    for (const root of [execPath, env.ORCA_APP_EXECUTABLE || '']) {
+      if (root) {
+        winCandidates.push(pathMod.join(pathMod.dirname(root), 'resources', 'bin', 'orca.exe'))
+      }
+    }
+    if (env.LOCALAPPDATA?.trim()) {
+      winCandidates.push(
+        pathMod.join(env.LOCALAPPDATA.trim(), 'Programs', 'orca', 'resources', 'bin', 'orca.exe')
+      )
+    }
+    if (env.ProgramFiles?.trim()) {
+      winCandidates.push(pathMod.join(env.ProgramFiles.trim(), 'Orca', 'resources', 'bin', 'orca.exe'))
+    }
+    for (const p of winCandidates) {
+      if (p && exists(p)) return p
+    }
+    return configured || 'orca'
+  }
+
+  const posixCandidates = [
     '/Applications/Orca.app/Contents/Resources/bin/orca',
-    path.join(process.env.HOME || '', '.local', 'bin', 'orca'),
+    ...(env.HOME?.trim() ? [pathMod.join(env.HOME.trim(), '.local', 'bin', 'orca')] : []),
     '/opt/homebrew/bin/orca',
     '/usr/local/bin/orca'
   ]
-  for (const p of candidates) {
-    if (p && fs.existsSync(p)) return p
+  for (const p of posixCandidates) {
+    if (p && exists(p)) return p
   }
   return configured || 'orca'
+}
+
+export interface BuildOrcaEnvOptions {
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  orcaBin?: string
+}
+
+export function buildOrcaEnv(opts: BuildOrcaEnvOptions = {}): NodeJS.ProcessEnv {
+  const platform = opts.platform ?? process.platform
+  const baseEnv = opts.env ?? process.env
+  const pathMod = platform === 'win32' ? path.win32 : path.posix
+  const delimiter = platform === 'win32' ? ';' : ':'
+
+  const extraPaths: string[] = []
+  if (opts.orcaBin && pathMod.isAbsolute(opts.orcaBin)) {
+    extraPaths.push(pathMod.dirname(opts.orcaBin))
+  }
+  if (platform !== 'win32') {
+    extraPaths.push(
+      '/Applications/Orca.app/Contents/Resources/bin',
+      ...(baseEnv.HOME?.trim() ? [pathMod.join(baseEnv.HOME.trim(), '.local', 'bin')] : []),
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+      '/usr/bin',
+      '/bin'
+    )
+  }
+
+  const uniqueExtra = [...new Set(extraPaths.filter(Boolean))]
+  const pathKey =
+    platform === 'win32'
+      ? (Object.keys(baseEnv).find((k) => k.toLowerCase() === 'path') ?? 'Path')
+      : 'PATH'
+  const existingPath = baseEnv[pathKey] || ''
+  const nextPath = [...uniqueExtra, ...(existingPath ? [existingPath] : [])].join(delimiter)
+
+  return {
+    ...baseEnv,
+    [pathKey]: nextPath
+  }
 }
 
 export type RunOrcaFn = (args: string[], opts?: { timeoutMs?: number }) => string
@@ -107,21 +180,10 @@ export interface DrainBridgeResult {
 }
 
 function defaultRunOrca(args: string[], opts: { timeoutMs?: number } = {}): string {
-  const extraPaths = [
-    '/Applications/Orca.app/Contents/Resources/bin',
-    path.join(process.env.HOME || '', '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    '/usr/bin',
-    '/bin'
-  ]
-  const env = {
-    ...process.env,
-    // Windows separates PATH entries with ';', not ':'.
-    PATH: `${extraPaths.join(path.delimiter)}${path.delimiter}${process.env.PATH || ''}`
-  }
+  const orcaBin = resolveOrcaBin()
+  const env = buildOrcaEnv({ orcaBin })
   try {
-    return execFileSync(resolveOrcaBin(), args, {
+    return execFileSync(orcaBin, args, {
       encoding: 'utf-8',
       env,
       timeout: opts.timeoutMs ?? 15_000,
