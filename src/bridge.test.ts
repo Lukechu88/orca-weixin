@@ -38,6 +38,10 @@ test('describeOrcaFailure translates known Orca CLI failures into actionable Chi
   )
   assert.match(describeOrcaFailure(new Error('No bot named Codex'), { bot: 'Codex' }), /没有名为 “Codex”/)
   assert.match(describeOrcaFailure(new Error('spawn orca ENOENT')), /找不到 orca/)
+  assert.match(
+    describeOrcaFailure(new Error('Cannot start the screen reader because it cannot connect to the Desktop.')),
+    /GNOME Orca/
+  )
   assert.match(describeOrcaFailure(new Error('connect ECONNREFUSED')), /连不上 Orca 主进程/)
   assert.equal(describeOrcaFailure(new Error('Error: Command failed: orca\nsomething broke')), 'something broke')
 })
@@ -121,15 +125,99 @@ test('resolveOrcaBin, buildOrcaEnv, and resolveBridgeTerminalCommand handle Wind
   )
   assert.equal(winEnv.PATH, undefined)
 
-  // POSIX PATH env: uses ':' and deduplicates orcaBin dir
+  // POSIX PATH env: uses ':', deduplicates entries, and keeps /usr/bin after user PATH
   const posixEnv = buildOrcaEnv({
     platform: 'darwin',
-    env: { HOME: '/Users/luke', PATH: '/usr/bin:/bin' },
+    env: { HOME: '/Users/luke', PATH: '/custom/bin:/usr/bin:/bin' },
     orcaBin: '/Applications/Orca.app/Contents/Resources/bin/orca'
   })
   assert.equal(
     posixEnv.PATH,
-    '/Applications/Orca.app/Contents/Resources/bin:/Users/luke/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/bin:/bin'
+    '/Applications/Orca.app/Contents/Resources/bin:/Users/luke/.local/bin:/opt/homebrew/bin:/usr/local/bin:/custom/bin:/usr/bin:/bin'
+  )
+
+  // Linux: resolves $XDG_CONFIG_HOME/orca/linux-orca-cli-shim/orca even when GNOME /usr/bin/orca exists
+  const xdgShim = '/home/alice/xdg-cfg/orca/linux-orca-cli-shim/orca'
+  const homeShim = '/home/alice/.config/orca/linux-orca-cli-shim/orca'
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'linux',
+      execPath: '/usr/bin/node',
+      env: {
+        HOME: '/home/alice',
+        XDG_CONFIG_HOME: '/home/alice/xdg-cfg',
+        ORCA_CLI_COMMAND: 'orca',
+        PATH: '/usr/bin:/bin'
+      },
+      existsSync: (p) => p === xdgShim || p === '/usr/bin/orca'
+    }),
+    xdgShim
+  )
+
+  // Linux: resolves default ~/.config/orca/linux-orca-cli-shim/orca when XDG_CONFIG_HOME is unset
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'linux',
+      execPath: '/usr/bin/node',
+      env: { HOME: '/home/alice', PATH: '/usr/bin:/bin' },
+      existsSync: (p) => p === homeShim || p === '/usr/bin/orca'
+    }),
+    homeShim
+  )
+
+  // Linux: explicit existing absolute ORCA_CLI_COMMAND takes precedence over shim
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'linux',
+      execPath: '/usr/bin/node',
+      env: { HOME: '/home/alice', ORCA_CLI_COMMAND: '/opt/custom/orca' },
+      existsSync: (p) => p === '/opt/custom/orca' || p === homeShim
+    }),
+    '/opt/custom/orca'
+  )
+
+  // Linux: resolves packaged resources/bin/orca sibling or custom non-system PATH entry
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'linux',
+      execPath: '/opt/Orca/orca',
+      env: { HOME: '/home/alice', PATH: '/usr/bin:/bin' },
+      existsSync: (p) => p === '/opt/Orca/resources/bin/orca' || p === '/usr/bin/orca'
+    }),
+    '/opt/Orca/resources/bin/orca'
+  )
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'linux',
+      execPath: '/usr/bin/node',
+      env: { HOME: '/home/alice', PATH: '/usr/bin:/opt/my-orca/bin:/bin' },
+      existsSync: (p) => p === '/opt/my-orca/bin/orca' || p === '/usr/bin/orca'
+    }),
+    '/opt/my-orca/bin/orca'
+  )
+
+  // Linux: when no real Orca CLI exists (only GNOME /usr/bin/orca), NEVER fall back to bare 'orca' or /usr/bin/orca
+  const missingLinuxBin = resolveOrcaBin({
+    platform: 'linux',
+    execPath: '/usr/bin/node',
+    env: { HOME: '/home/alice', PATH: '/usr/bin:/bin' },
+    existsSync: (p) => p === '/usr/bin/orca' || p === '/bin/orca'
+  })
+  assert.equal(missingLinuxBin, homeShim)
+  assert.notEqual(missingLinuxBin, 'orca')
+  assert.notEqual(missingLinuxBin, '/usr/bin/orca')
+
+  // Linux PATH env: puts shim dir before user PATH and never prepends /usr/bin ahead of user PATH
+  const linuxEnv = buildOrcaEnv({
+    platform: 'linux',
+    env: { HOME: '/home/alice', PATH: '/home/alice/bin:/usr/bin' },
+    orcaBin: homeShim
+  })
+  const linuxPathEntries = (linuxEnv.PATH || '').split(':')
+  assert.equal(linuxPathEntries[0], '/home/alice/.config/orca/linux-orca-cli-shim')
+  assert.ok(
+    linuxPathEntries.indexOf('/home/alice/bin') < linuxPathEntries.indexOf('/usr/bin'),
+    '/usr/bin must not be prepended ahead of user PATH on Linux'
   )
 
   // Bridge terminal keepalive command per platform

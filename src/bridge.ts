@@ -64,6 +64,21 @@ export interface ResolveOrcaBinOptions {
   existsSync?: (p: string) => boolean
 }
 
+const LINUX_SYSTEM_BIN_DIRS = new Set(['/usr/bin', '/bin', '/usr/sbin', '/sbin'])
+
+function linuxShimCandidates(env: NodeJS.ProcessEnv): string[] {
+  const candidates: string[] = []
+  const xdgConfig = env.XDG_CONFIG_HOME?.trim()
+  if (xdgConfig && path.posix.isAbsolute(xdgConfig)) {
+    candidates.push(path.posix.join(xdgConfig, 'orca', 'linux-orca-cli-shim', 'orca'))
+  }
+  const home = env.HOME?.trim()
+  if (home) {
+    candidates.push(path.posix.join(home, '.config', 'orca', 'linux-orca-cli-shim', 'orca'))
+  }
+  return [...new Set(candidates)]
+}
+
 export function resolveOrcaBin(opts: ResolveOrcaBinOptions = {}): string {
   const platform = opts.platform ?? process.platform
   const execPath = opts.execPath ?? process.execPath
@@ -72,7 +87,7 @@ export function resolveOrcaBin(opts: ResolveOrcaBinOptions = {}): string {
   const pathMod = platform === 'win32' ? path.win32 : path.posix
 
   // Honor an explicit absolute override first; bare names (like 'orca') are skipped
-  // here so Windows cannot accidentally hit Orca.exe in the install root.
+  // here so Windows cannot hit Orca.exe and Linux cannot hit GNOME's /usr/bin/orca.
   const configured = env.ORCA_CLI_COMMAND?.trim()
   if (configured && pathMod.isAbsolute(configured) && exists(configured)) {
     return configured
@@ -102,6 +117,33 @@ export function resolveOrcaBin(opts: ResolveOrcaBinOptions = {}): string {
     return configured || 'orca'
   }
 
+  // On Linux, /usr/bin/orca is commonly the GNOME Orca screen reader. Check the
+  // official Linux CLI shim, packaged sibling CLI, user bins, and non-system PATH
+  // entries, and never fall back to bare 'orca' so we never launch the screen reader.
+  if (platform === 'linux') {
+    const shims = linuxShimCandidates(env)
+    const linuxCandidates: string[] = [...shims]
+    for (const root of [execPath, env.ORCA_APP_EXECUTABLE || '']) {
+      if (root && pathMod.isAbsolute(root)) {
+        linuxCandidates.push(pathMod.join(pathMod.dirname(root), 'resources', 'bin', 'orca'))
+      }
+    }
+    if (env.HOME?.trim()) {
+      linuxCandidates.push(pathMod.join(env.HOME.trim(), '.local', 'bin', 'orca'))
+    }
+    linuxCandidates.push('/usr/local/bin/orca')
+    for (const rawDir of (env.PATH || '').split(':')) {
+      const dir = rawDir.trim().replace(/\/+$/, '') || (rawDir.trim() === '/' ? '/' : '')
+      if (!dir || !pathMod.isAbsolute(dir) || LINUX_SYSTEM_BIN_DIRS.has(dir)) continue
+      linuxCandidates.push(pathMod.join(dir, 'orca'))
+    }
+    for (const p of new Set(linuxCandidates)) {
+      if (p && exists(p)) return p
+    }
+    if (configured && pathMod.isAbsolute(configured)) return configured
+    return shims[0] || '/usr/local/bin/orca'
+  }
+
   const posixCandidates = [
     '/Applications/Orca.app/Contents/Resources/bin/orca',
     ...(env.HOME?.trim() ? [pathMod.join(env.HOME.trim(), '.local', 'bin', 'orca')] : []),
@@ -126,28 +168,41 @@ export function buildOrcaEnv(opts: BuildOrcaEnvOptions = {}): NodeJS.ProcessEnv 
   const pathMod = platform === 'win32' ? path.win32 : path.posix
   const delimiter = platform === 'win32' ? ';' : ':'
 
-  const extraPaths: string[] = []
+  const prependPaths: string[] = []
   if (opts.orcaBin && pathMod.isAbsolute(opts.orcaBin)) {
-    extraPaths.push(pathMod.dirname(opts.orcaBin))
+    prependPaths.push(pathMod.dirname(opts.orcaBin))
   }
-  if (platform !== 'win32') {
-    extraPaths.push(
+  if (platform === 'linux') {
+    for (const shim of linuxShimCandidates(baseEnv)) {
+      prependPaths.push(pathMod.dirname(shim))
+    }
+    if (baseEnv.HOME?.trim()) {
+      prependPaths.push(pathMod.join(baseEnv.HOME.trim(), '.local', 'bin'))
+    }
+    prependPaths.push('/usr/local/bin')
+  } else if (platform !== 'win32') {
+    prependPaths.push(
       '/Applications/Orca.app/Contents/Resources/bin',
       ...(baseEnv.HOME?.trim() ? [pathMod.join(baseEnv.HOME.trim(), '.local', 'bin')] : []),
       '/opt/homebrew/bin',
-      '/usr/local/bin',
-      '/usr/bin',
-      '/bin'
+      '/usr/local/bin'
     )
   }
 
-  const uniqueExtra = [...new Set(extraPaths.filter(Boolean))]
   const pathKey =
     platform === 'win32'
       ? (Object.keys(baseEnv).find((k) => k.toLowerCase() === 'path') ?? 'Path')
       : 'PATH'
-  const existingPath = baseEnv[pathKey] || ''
-  const nextPath = [...uniqueExtra, ...(existingPath ? [existingPath] : [])].join(delimiter)
+  const existingEntries = (baseEnv[pathKey] || '')
+    .split(delimiter)
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+  // Keep /usr/bin and /bin after user PATH so system binaries (e.g. GNOME /usr/bin/orca on Linux)
+  // never shadow the real Orca CLI.
+  const fallbackSystemPaths = platform === 'win32' ? [] : ['/usr/bin', '/bin']
+  const nextPath = [...new Set([...prependPaths.filter(Boolean), ...existingEntries, ...fallbackSystemPaths])].join(
+    delimiter
+  )
 
   return {
     ...baseEnv,
@@ -249,8 +304,11 @@ export function describeOrcaFailure(err: unknown, ctx: { bot?: string } = {}): s
   if (/no bot named|bot_not_found|unknown bot|bot not found/i.test(text)) {
     return `本机 Orca 里没有名为 ${bot} 的 Bot。请先在 Orca 里建一个，或把插件设置里的入口 Bot 改成已存在的名字。`
   }
+  if (/Cannot start the screen reader/i.test(text)) {
+    return '命中了 Linux GNOME Orca 屏幕阅读器（/usr/bin/orca）而非 Orca CLI。请确认 ~/.config/orca/linux-orca-cli-shim/orca 存在，或通过环境变量 ORCA_CLI_COMMAND 指定正确的 Orca CLI 路径。'
+  }
   if (/ENOENT/i.test(text)) {
-    return '找不到 orca 命令行（Orca 可能没装在这个路径，或版本过旧）。'
+    return '找不到 orca 命令行（可通过环境变量 ORCA_CLI_COMMAND 指定路径；Linux 下默认位于 ~/.config/orca/linux-orca-cli-shim/orca）。'
   }
   if (/ECONNREFUSED|ETIMEDOUT|socket hang up|EPIPE/i.test(text)) {
     return '连不上 Orca 主进程，确认 Orca 正在运行、没被挂起或重启中。'
