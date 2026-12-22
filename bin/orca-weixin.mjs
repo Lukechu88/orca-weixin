@@ -42,9 +42,12 @@ const QUOTE_CACHE_MAX_TEXT_CHARS = 16_000;
 const QUOTE_CACHE_MAX_TOTAL_CHARS = 2_000_000;
 const QUOTE_CACHE_TTL_MS = 30 * 24 * 3600_000;
 const QUOTE_CACHE_WAIT_TIMEOUT_MS = 1_000;
+const QUOTE_CACHE_CLEAR_WAIT_TIMEOUT_MS = 3_000;
 const QUOTE_CACHE_POLL_MS = 10;
 const QUOTE_CACHE_CLAIM_GRACE_MS = 2_000;
+const QUOTE_CACHE_CLAIM_MAX_AGE_MS = 10 * 60_000;
 const quoteCacheWaitBuf = new Int32Array(new SharedArrayBuffer(4));
+const orphanedQuoteCacheClaims = new Set();
 
 const UploadMediaType = { IMAGE: 1, VIDEO: 2, FILE: 3 };
 const MessageType = { BOT: 2 };
@@ -127,6 +130,11 @@ function sleepSync(ms) {
   } catch {}
 }
 
+function quoteCacheBindingId(account) {
+  if (!account || typeof account.accountId !== "string" || !account.accountId) return "";
+  return JSON.stringify([account.accountId, account.savedAt || ""]);
+}
+
 function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -134,6 +142,56 @@ function isProcessAlive(pid) {
     return true;
   } catch (err) {
     return err?.code !== "ESRCH";
+  }
+}
+
+function removeQuoteCacheClaim(filePath) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      fs.unlinkSync(filePath);
+      orphanedQuoteCacheClaims.delete(filePath);
+      return true;
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        orphanedQuoteCacheClaims.delete(filePath);
+        return true;
+      }
+      sleepSync(2);
+    }
+  }
+  orphanedQuoteCacheClaims.add(filePath);
+  return false;
+}
+
+function retryOrphanedQuoteCacheClaims() {
+  for (const filePath of [...orphanedQuoteCacheClaims]) {
+    try {
+      fs.unlinkSync(filePath);
+      orphanedQuoteCacheClaims.delete(filePath);
+    } catch (err) {
+      if (err?.code === "ENOENT") orphanedQuoteCacheClaims.delete(filePath);
+    }
+  }
+}
+
+function readAccountBindingForMerge() {
+  let rawText;
+  try {
+    rawText = fs.readFileSync(ACCOUNT_FILE, "utf-8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return { ok: true, bindingId: "" };
+    return { ok: false, bindingId: "" };
+  }
+  try {
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, bindingId: "" };
+    }
+    const accountId = typeof parsed.accountId === "string" ? parsed.accountId : "";
+    const savedAt = typeof parsed.savedAt === "string" ? parsed.savedAt : "";
+    return { ok: true, bindingId: quoteCacheBindingId({ accountId, savedAt }) };
+  } catch {
+    return { ok: false, bindingId: "" };
   }
 }
 
@@ -152,6 +210,7 @@ function isQuoteCacheEntry(value) {
     return false;
   }
   if (value.fileName !== undefined && typeof value.fileName !== "string") return false;
+  if (value.bindingId !== undefined && typeof value.bindingId !== "string") return false;
   return true;
 }
 
@@ -213,8 +272,9 @@ function readLiveQuoteCacheClaims(claimsDir) {
   let names;
   try {
     names = fs.readdirSync(claimsDir);
-  } catch {
-    return [];
+  } catch (err) {
+    if (err?.code === "ENOENT") return { ok: true, claims: [] };
+    return { ok: false, claims: [] };
   }
   const live = [];
   const now = Date.now();
@@ -226,8 +286,9 @@ function readLiveQuoteCacheClaims(claimsDir) {
     try {
       raw = fs.readFileSync(filePath, "utf-8");
       mtimeMs = fs.statSync(filePath).mtimeMs;
-    } catch {
-      continue;
+    } catch (err) {
+      if (err?.code === "ENOENT") continue;
+      return { ok: false, claims: [] };
     }
     let parsed = null;
     try {
@@ -246,39 +307,42 @@ function readLiveQuoteCacheClaims(claimsDir) {
       typeof c?.choosing === "boolean" &&
       typeof c?.number === "number" &&
       Number.isFinite(c.number) &&
-      c.number >= 0;
+      c.number >= 0 &&
+      typeof c?.ts === "number" &&
+      Number.isFinite(c.ts);
     if (!valid) {
-      if (now - mtimeMs > QUOTE_CACHE_CLAIM_GRACE_MS) {
-        try {
-          fs.unlinkSync(filePath);
-        } catch {}
-      }
+      if (now - mtimeMs > QUOTE_CACHE_CLAIM_GRACE_MS) removeQuoteCacheClaim(filePath);
+      continue;
+    }
+    if (now - c.ts > QUOTE_CACHE_CLAIM_MAX_AGE_MS) {
+      removeQuoteCacheClaim(filePath);
       continue;
     }
     if (!isProcessAlive(c.pid)) {
-      try {
-        fs.unlinkSync(filePath);
-      } catch {}
+      removeQuoteCacheClaim(filePath);
       continue;
     }
     live.push({ path: filePath, claim: c });
   }
-  return live;
+  return { ok: true, claims: live };
 }
 
 // Keep this claim protocol in sync with src/state.ts (Lamport bakery over per-process
 // claim files; dead-process claims are recovered by PID liveness, never by stealing a live lock).
-function withQuoteCacheClaim(claimsDir, fn) {
+function withQuoteCacheClaim(claimsDir, fn, timeoutMs = QUOTE_CACHE_WAIT_TIMEOUT_MS) {
   let claimPath = null;
   const id = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString("hex")}`;
   const base = { id, pid: process.pid, ts: Date.now() };
   try {
+    retryOrphanedQuoteCacheClaims();
     fs.mkdirSync(claimsDir, { recursive: true, mode: 0o700 });
     claimPath = writeQuoteCacheClaim(claimsDir, { ...base, choosing: true, number: 0 });
     if (!claimPath) return null;
-    const deadline = Date.now() + QUOTE_CACHE_WAIT_TIMEOUT_MS;
+    const deadline = Date.now() + timeoutMs;
+    const electionScan = readLiveQuoteCacheClaims(claimsDir);
+    if (!electionScan.ok) return null;
     let maxNumber = 0;
-    for (const entry of readLiveQuoteCacheClaims(claimsDir)) {
+    for (const entry of electionScan.claims) {
       if (entry.claim.id === id) continue;
       if (entry.claim.number > maxNumber) maxNumber = entry.claim.number;
     }
@@ -287,9 +351,10 @@ function withQuoteCacheClaim(claimsDir, fn) {
       return null;
     }
     while (true) {
-      const claims = readLiveQuoteCacheClaims(claimsDir);
+      const scan = readLiveQuoteCacheClaims(claimsDir);
+      if (!scan.ok) return null;
       let blocked = false;
-      for (const entry of claims) {
+      for (const entry of scan.claims) {
         if (entry.claim.id === id) continue;
         if (entry.claim.choosing) {
           blocked = true;
@@ -312,11 +377,7 @@ function withQuoteCacheClaim(claimsDir, fn) {
   } catch {
     return null;
   } finally {
-    if (claimPath) {
-      try {
-        fs.unlinkSync(claimPath);
-      } catch {}
-    }
+    if (claimPath) removeQuoteCacheClaim(claimPath);
   }
 }
 
@@ -347,25 +408,40 @@ function readQuoteCacheForMerge(filePath) {
   }
 }
 
-function mergeQuoteCacheEntries(entries) {
+function mergeQuoteCacheEntries(entries, expectedBindingId) {
   if (!entries || typeof entries !== "object") return;
+  if (!expectedBindingId) return;
   const incoming = [];
   for (const [id, entry] of Object.entries(entries)) {
-    if (id && isQuoteCacheEntry(entry)) incoming.push([id, entry]);
+    if (!id || !isQuoteCacheEntry(entry)) continue;
+    if (entry.bindingId && entry.bindingId !== expectedBindingId) continue;
+    incoming.push([id, { ...entry, bindingId: expectedBindingId }]);
   }
   if (incoming.length === 0) return;
   try {
     fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
   } catch {}
   withQuoteCacheClaim(QUOTE_CACHE_CLAIMS_DIR, () => {
+    const account = readAccountBindingForMerge();
+    if (!account.ok || account.bindingId !== expectedBindingId) return null;
     const read = readQuoteCacheForMerge(QUOTE_CACHE_FILE);
     if (!read.ok) return null;
     const merged = Object.create(null);
     for (const [id, entry] of Object.entries(read.cache)) {
-      if (id && isQuoteCacheEntry(entry)) merged[id] = entry;
+      if (!id || !isQuoteCacheEntry(entry)) continue;
+      if (entry.bindingId && entry.bindingId !== expectedBindingId) continue;
+      merged[id] = entry;
     }
     for (const [id, entry] of incoming) merged[id] = entry;
     const next = pruneQuoteCache(merged, Date.now());
+    try {
+      for (const name of fs.readdirSync(STATE_DIR)) {
+        if (!name.startsWith(`${path.basename(QUOTE_CACHE_FILE)}.tmp-`)) continue;
+        try {
+          fs.unlinkSync(path.join(STATE_DIR, name));
+        } catch {}
+      }
+    } catch {}
     const tmp = `${QUOTE_CACHE_FILE}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
     try {
       fs.writeFileSync(tmp, JSON.stringify(next), { encoding: "utf-8", mode: 0o600 });
@@ -383,12 +459,12 @@ function mergeQuoteCacheEntries(entries) {
   });
 }
 
-function cacheSingleQuoteEntry(id, entry) {
+function cacheSingleQuoteEntry(id, entry, bindingId) {
   const key = typeof id === "string" ? id.trim() : String(id ?? "").trim();
-  if (!key) return;
+  if (!key || !bindingId) return;
   const batch = Object.create(null);
   batch[key] = entry;
-  mergeQuoteCacheEntries(batch);
+  mergeQuoteCacheEntries(batch, bindingId);
 }
 
 function classifyMediaKind(filePath) {
@@ -596,6 +672,7 @@ async function cmdSend(args) {
   const baseUrl = account.baseUrl || DEFAULT_BASE_URL;
   const cdnBaseUrl = account.cdnBaseUrl || DEFAULT_CDN_BASE_URL;
   const contextToken = contextTokens[to];
+  const bindingId = quoteCacheBindingId(account);
 
   if (text.trim()) {
     for (const chunk of splitLongText(text.trim())) {
@@ -608,11 +685,15 @@ async function cmdSend(args) {
         contextToken,
       );
       if (sent?.serverMessageId) {
-        cacheSingleQuoteEntry(sent.serverMessageId, {
-          role: "out",
-          text: chunk,
-          ts: Date.now(),
-        });
+        cacheSingleQuoteEntry(
+          sent.serverMessageId,
+          {
+            role: "out",
+            text: chunk,
+            ts: Date.now(),
+          },
+          bindingId,
+        );
       }
     }
   }
@@ -621,13 +702,17 @@ async function cmdSend(args) {
     if (!fp) continue;
     const sent = await sendMedia(baseUrl, cdnBaseUrl, account.botToken, to, fp, contextToken);
     if (sent?.serverMessageId) {
-      cacheSingleQuoteEntry(sent.serverMessageId, {
-        role: "out",
-        text: "",
-        ts: Date.now(),
-        mediaKind: classifyMediaKind(fp),
-        fileName: path.basename(fp),
-      });
+      cacheSingleQuoteEntry(
+        sent.serverMessageId,
+        {
+          role: "out",
+          text: "",
+          ts: Date.now(),
+          mediaKind: classifyMediaKind(fp),
+          fileName: path.basename(fp),
+        },
+        bindingId,
+      );
     }
   }
 
@@ -722,18 +807,31 @@ function cmdPending() {
   );
 }
 
-function clearQuoteCacheFiles() {
+function deleteQuoteCacheFilesNow() {
   try {
     fs.unlinkSync(QUOTE_CACHE_FILE);
   } catch {}
   try {
+    const base = path.basename(QUOTE_CACHE_FILE);
     for (const name of fs.readdirSync(STATE_DIR)) {
-      if (!name.startsWith(`${path.basename(QUOTE_CACHE_FILE)}.corrupt-`)) continue;
+      if (!name.startsWith(`${base}.corrupt-`) && !name.startsWith(`${base}.tmp-`)) continue;
       try {
         fs.unlinkSync(path.join(STATE_DIR, name));
       } catch {}
     }
   } catch {}
+}
+
+function clearQuoteCacheFiles() {
+  const claimed = withQuoteCacheClaim(
+    QUOTE_CACHE_CLAIMS_DIR,
+    () => {
+      deleteQuoteCacheFilesNow();
+      return true;
+    },
+    QUOTE_CACHE_CLEAR_WAIT_TIMEOUT_MS,
+  );
+  if (claimed === null) deleteQuoteCacheFilesNow();
 }
 
 function cmdLogout() {

@@ -843,21 +843,25 @@ function normalizeRefId(value: unknown): string | undefined {
   return undefined
 }
 
-function parsePartialText(raw: RefMessagePartialText | undefined | null): RefMessagePartialText | undefined {
-  if (!raw || typeof raw !== 'object') return undefined
+function parsePartialText(raw: unknown): RefMessagePartialText | undefined {
+  if (raw === undefined) return undefined
+  // Presence of partial_text (even empty object / unknown fields / wrong type / null)
+  // must keep the quote marked as partial, never degrade it to a full quote.
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const source = raw as Record<string, unknown>
   const partial: RefMessagePartialText = {}
-  if (typeof raw.start === 'string') partial.start = raw.start
-  if (typeof raw.end === 'string') partial.end = raw.end
-  if (typeof raw.startindex === 'number' && Number.isFinite(raw.startindex)) {
-    partial.startindex = raw.startindex
+  if (typeof source.start === 'string') partial.start = source.start
+  if (typeof source.end === 'string') partial.end = source.end
+  if (typeof source.startindex === 'number' && Number.isFinite(source.startindex)) {
+    partial.startindex = source.startindex
   }
-  if (typeof raw.endindex === 'number' && Number.isFinite(raw.endindex)) {
-    partial.endindex = raw.endindex
+  if (typeof source.endindex === 'number' && Number.isFinite(source.endindex)) {
+    partial.endindex = source.endindex
   }
-  if (typeof raw.quotemd5 === 'string' && raw.quotemd5.trim()) {
-    partial.quotemd5 = raw.quotemd5.trim().toLowerCase()
+  if (typeof source.quotemd5 === 'string' && source.quotemd5.trim()) {
+    partial.quotemd5 = source.quotemd5.trim().toLowerCase()
   }
-  return Object.keys(partial).length > 0 ? partial : undefined
+  return partial
 }
 
 function md5Hex(text: string): string {
@@ -868,8 +872,8 @@ function md5Hex(text: string): string {
  * Reconstructs a partial-quote selection from the cached full message text.
  * Current WeChat clients send only boundary characters plus quotemd5 (startindex/endindex
  * are commonly 0), so every candidate between start/end boundary pairs is verified by MD5.
- * Without quotemd5 only a single unambiguous boundary candidate is accepted; startindex/endindex
- * act as a candidate hint, not as proof, because their exact protocol semantics are unverified.
+ * Without quotemd5 the entire candidate set must be unambiguous; startindex/endindex only
+ * act as a consistency hint, because their exact protocol semantics are unverified.
  */
 export function reconstructPartialQuote(
   fullText: string,
@@ -906,20 +910,18 @@ export function reconstructPartialQuote(
   let startPos = fullText.indexOf(start)
   let checked = 0
   const maxCandidates = 20_000
-  let firstCandidate: string | null = null
-  let hasDistinctCandidates = false
+  let uniqueCandidate: string | null = null
   while (startPos !== -1) {
     let endPos = fullText.indexOf(end, startPos)
     while (endPos !== -1) {
       const candidate = fullText.slice(startPos, endPos + end.length)
       if (expectedMd5) {
         if (md5Hex(candidate) === expectedMd5) return candidate
-      } else if (indexHint !== null) {
-        if (candidate === indexHint) return candidate
-      } else if (firstCandidate === null) {
-        firstCandidate = candidate
-      } else if (candidate !== firstCandidate) {
-        hasDistinctCandidates = true
+      } else if (uniqueCandidate === null) {
+        uniqueCandidate = candidate
+      } else if (candidate !== uniqueCandidate) {
+        // Ambiguous without MD5: reject instead of letting an index hint pick a broad span.
+        return null
       }
       checked += 1
       if (checked >= maxCandidates) return null
@@ -927,8 +929,10 @@ export function reconstructPartialQuote(
     }
     startPos = fullText.indexOf(start, startPos + 1)
   }
-  if (expectedMd5 || indexHint !== null) return null
-  return hasDistinctCandidates ? null : firstCandidate
+  if (expectedMd5) return null
+  if (uniqueCandidate === null) return null
+  if (indexHint !== null && indexHint !== uniqueCandidate) return null
+  return uniqueCandidate
 }
 
 export function extractMessageContent(msg: WeixinMessage): ExtractedMessageContent {

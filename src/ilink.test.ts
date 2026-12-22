@@ -300,6 +300,17 @@ test('reconstructPartialQuote requires md5 verification for ambiguous boundary c
   assert.equal(reconstructPartialQuote('prefix[selected]suffix', { start: '[', end: ']' }), '[selected]')
   // Repeated boundary chars without md5 are ambiguous and must fail.
   assert.equal(reconstructPartialQuote('甲甲A甲B甲', { start: '甲', end: '甲' }), null)
+  // Integer index hint cannot bypass ambiguity rejection when md5 is missing.
+  assert.equal(reconstructPartialQuote('[A]SECRET[B]', { start: '[', end: ']' }), null)
+  assert.equal(
+    reconstructPartialQuote('[A]SECRET[B]', {
+      start: '[',
+      end: ']',
+      startindex: 0,
+      endindex: 12
+    }),
+    null
+  )
   // Non-integer / invalid indices are ignored instead of being trusted.
   assert.equal(
     reconstructPartialQuote('甲甲甲', { start: '甲', end: '甲', startindex: 0.5, endindex: 2 }),
@@ -400,6 +411,29 @@ test('extractMessageContent keeps quote and quoteSummary aligned across multiple
     ]
   })
   assert.equal(nonString.quoteSummary, '')
+
+  // Presence of partial_text must survive empty / unknown / wrong-type payloads.
+  const emptyPartial = extractMessageContent({
+    item_list: [
+      {
+        type: MessageItemType.TEXT,
+        text_item: { text: 'q' },
+        ref_msg: { message_item: { msg_id: 'id' }, partial_text: {} }
+      }
+    ]
+  })
+  assert.deepEqual(emptyPartial.quote?.partial, {})
+  assert.equal(emptyPartial.quote?.refId, 'id')
+  const badPartial = extractMessageContent({
+    item_list: [
+      {
+        type: MessageItemType.TEXT,
+        text_item: { text: 'q' },
+        ref_msg: { message_item: { msg_id: 'id' }, partial_text: 'bad' as unknown as object }
+      }
+    ]
+  })
+  assert.deepEqual(badPartial.quote?.partial, {})
 })
 
 test('AES-128-ECB encryption, key parsing, media upload & inbound download roundtrip', async () => {

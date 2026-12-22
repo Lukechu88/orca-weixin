@@ -15,7 +15,7 @@ import {
 } from './bridge'
 import { splitLongText } from './ilink'
 import { formatAgentsListReply } from './routing'
-import { StateStore, type QuoteCache } from './state'
+import { StateStore, quoteCacheBindingId, type QuoteCache } from './state'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -1230,6 +1230,14 @@ test('CLI send writes quote cache and concurrent CLI/plugin writers merge withou
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-cli-quote-'))
   const received: Array<{ text: string; to: string }> = []
   let pendingResponses: Array<() => void> = []
+  let markAllArrived: () => void = () => {}
+  const allArrived = new Promise<void>((resolve) => {
+    markAllArrived = resolve
+  })
+  let releaseClients: () => void = () => {}
+  const clientsReleased = new Promise<void>((resolve) => {
+    releaseClients = resolve
+  })
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', (chunk) => {
@@ -1252,13 +1260,13 @@ test('CLI send writes quote cache and concurrent CLI/plugin writers merge withou
             res.writeHead(200, { 'Content-Type': 'application/json' })
             res.end(`{"ret":0,"message_id":${id}}`)
           })
-          if (pendingResponses.length >= 3) {
-            const batch = pendingResponses
-            pendingResponses = []
-            // Release all competing CLI writers together so their cache writes race.
-            setTimeout(() => {
+          if (pendingResponses.length === 3) {
+            markAllArrived()
+            void clientsReleased.then(() => {
+              const batch = pendingResponses
+              pendingResponses = []
               for (const respond of batch) respond()
-            }, 10)
+            })
           }
           return
         }
@@ -1303,28 +1311,40 @@ test('CLI send writes quote cache and concurrent CLI/plugin writers merge withou
         savedAt: ''
       })
     )
+    const cliPromises = [runCli('msgA'), runCli('msgB'), runCli('msgC')]
+    await allArrived
     const store = new StateStore(root)
+    const bindingId = quoteCacheBindingId({ accountId: 'acc-cli', savedAt: '' })
+    let markPluginStarted: () => void = () => {}
+    const pluginStarted = new Promise<void>((resolve) => {
+      markPluginStarted = resolve
+    })
     const pluginWrites = (async () => {
+      markPluginStarted()
       for (let i = 0; i < 30; i++) {
-        await new Promise((r) => setTimeout(r, 5))
         const batch: QuoteCache = Object.create(null)
         batch[`plugin-${i}`] = { role: 'in', text: `plugin msg ${i}`, ts: Date.now() }
-        store.mergeQuoteCacheEntries(batch)
+        store.mergeQuoteCacheEntries(batch, { bindingId })
+        await new Promise((r) => setTimeout(r, 1))
       }
     })()
-    const results = await Promise.all([runCli('msgA'), runCli('msgB'), runCli('msgC'), pluginWrites])
+    await pluginStarted
+    // Release the three CLI responses while plugin writes are running to force claim contention.
+    releaseClients()
+    const results = await Promise.all([...cliPromises, pluginWrites])
     for (const result of results.slice(0, 3)) {
       const cliResult = result as { code: number; stderr: string }
       assert.equal(cliResult.code, 0, cliResult.stderr)
     }
     const cache = JSON.parse(fs.readFileSync(path.join(root, 'quote-cache.json'), 'utf-8')) as Record<
       string,
-      { role?: string; text?: string }
+      { role?: string; text?: string; bindingId?: string }
     >
     assert.equal(cache['7541196000000000001']?.role, 'out')
     assert.equal(cache['7541196000000000001']?.text, 'msgA')
     assert.equal(cache['7541196000000000002']?.text, 'msgB')
     assert.equal(cache['7541196000000000003']?.text, 'msgC')
+    assert.equal(cache['7541196000000000001']?.bindingId, bindingId)
     for (let i = 0; i < 30; i++) {
       assert.equal(cache[`plugin-${i}`]?.text, `plugin msg ${i}`)
     }
@@ -1345,6 +1365,7 @@ test('partial quote reconstruction failure never forwards unselected full text',
     const fullText = '第一段绝密内容，第二段隐私文本。'
     const spaceText = '前文 后文'
     const repeatedText = '甲'.repeat(210)
+    const bracketText = '[A]SECRET[B]'
     let polls = 0
     const bridge = new WeixinBridgeService({
       stateDir: root,
@@ -1439,6 +1460,82 @@ test('partial quote reconstruction failure never forwards unselected full text',
                       text_item: { text: '局部候选耗尽' }
                     }
                   ]
+                },
+                {
+                  message_id: '7541198000000000004',
+                  from_user_id: 'owner',
+                  message_type: 1,
+                  context_token: 'ctx',
+                  item_list: [
+                    {
+                      type: 1,
+                      ref_msg: { message_item: { msg_id: 'id-full' }, partial_text: {} },
+                      text_item: { text: '空partial对象' }
+                    }
+                  ]
+                },
+                {
+                  message_id: '7541198000000000005',
+                  from_user_id: 'owner',
+                  message_type: 1,
+                  context_token: 'ctx',
+                  item_list: [
+                    {
+                      type: 1,
+                      ref_msg: {
+                        message_item: { msg_id: 'id-full' },
+                        partial_text: { unknown: 'field' }
+                      },
+                      text_item: { text: '未知partial字段' }
+                    }
+                  ]
+                },
+                {
+                  message_id: '7541198000000000006',
+                  from_user_id: 'owner',
+                  message_type: 1,
+                  context_token: 'ctx',
+                  item_list: [
+                    {
+                      type: 1,
+                      ref_msg: { message_item: { msg_id: 'id-full' }, partial_text: 'bad-type' },
+                      text_item: { text: '错误类型partial' }
+                    }
+                  ]
+                },
+                {
+                  message_id: '7541198000000000007',
+                  from_user_id: 'owner',
+                  message_type: 1,
+                  context_token: 'ctx',
+                  item_list: [
+                    {
+                      type: 1,
+                      ref_msg: { message_item: { msg_id: 'id-full' }, partial_text: null },
+                      text_item: { text: 'null partial' }
+                    }
+                  ]
+                },
+                {
+                  message_id: '7541198000000000008',
+                  from_user_id: 'owner',
+                  message_type: 1,
+                  context_token: 'ctx',
+                  item_list: [
+                    {
+                      type: 1,
+                      ref_msg: {
+                        message_item: { msg_id: 'id-brackets' },
+                        partial_text: {
+                          start: '[',
+                          end: ']',
+                          startindex: 0,
+                          endindex: 12
+                        }
+                      },
+                      text_item: { text: '整数索引多候选' }
+                    }
+                  ]
                 }
               ]
             })
@@ -1462,20 +1559,26 @@ test('partial quote reconstruction failure never forwards unselected full text',
       seed['id-full'] = { role: 'in', text: fullText, ts: Date.now() }
       seed['id-space'] = { role: 'in', text: spaceText, ts: Date.now() }
       seed['id-rep'] = { role: 'in', text: repeatedText, ts: Date.now() }
+      seed['id-brackets'] = { role: 'in', text: bracketText, ts: Date.now() }
       bridge.store.mergeQuoteCacheEntries(seed)
       await bridge.start()
       const deadline = Date.now() + 4000
-      while (prompts.length < 3 && Date.now() < deadline) {
+      while (prompts.length < 8 && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 20))
       }
-      assert.equal(prompts.length, 3)
+      assert.equal(prompts.length, 8)
       assert.ok(prompts[0].includes('> 引用：（未能还原被引用的局部内容，id=id-full）'))
       assert.ok(prompts[1].includes('> 引用：（未能还原被引用的局部内容，id=id-space）'))
       assert.ok(prompts[2].includes('> 引用：（未能还原被引用的局部内容，id=id-rep）'))
+      for (let i = 3; i <= 6; i++) {
+        assert.ok(prompts[i].includes('> 引用：（未能还原被引用的局部内容，id=id-full）'))
+      }
+      assert.ok(prompts[7].includes('> 引用：（未能还原被引用的局部内容，id=id-brackets）'))
       for (const prompt of prompts) {
         assert.ok(!prompt.includes('绝密'), 'must not leak unselected full text')
         assert.ok(!prompt.includes('前文'), 'whitespace-only selection must not fall back to full text')
         assert.ok(!prompt.includes('甲甲'), 'candidate exhaustion must not fall back to full text')
+        assert.ok(!prompt.includes('SECRET'), 'ambiguous integer-index quote must not leak full text')
       }
     } finally {
       await bridge.dispose()
@@ -1574,7 +1677,7 @@ test('outbound split failure still caches chunks accepted before the failure', a
   })
 })
 
-test('quote cache recovers dead claims, respects live claims, handles read failures, and clears on account change/logout', () => {
+test('quote cache recovers claims/scans safely, preserves history on read errors, and binds/clears by account', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-quote-lock-'))
   const store = new StateStore(root)
   const claimsDir = path.join(root, 'quote-cache.claims')
@@ -1611,6 +1714,35 @@ test('quote cache recovers dead claims, respects live claims, handles read failu
     store.mergeQuoteCacheEntries(batchBlocked)
     assert.equal(store.getQuoteCacheEntry('entry-blocked')?.text, 'blocked')
 
+    // A claim far beyond any critical-section lifetime (e.g. PID reuse) is recovered.
+    const ancientClaimPath = path.join(claimsDir, 'claim-ancient.json')
+    fs.writeFileSync(
+      ancientClaimPath,
+      JSON.stringify({
+        id: 'ancient',
+        pid: process.pid,
+        choosing: false,
+        number: 1,
+        ts: Date.now() - 11 * 60_000
+      })
+    )
+    const batchAncient: QuoteCache = Object.create(null)
+    batchAncient['entry-ancient'] = { role: 'in', text: 'ancient-ok', ts: Date.now() }
+    store.mergeQuoteCacheEntries(batchAncient)
+    assert.equal(store.getQuoteCacheEntry('entry-ancient')?.text, 'ancient-ok')
+    assert.equal(fs.existsSync(ancientClaimPath), false)
+
+    // Claim scan error (unreadable claim path) must abort merge, never treat claims dir as idle.
+    const unreadableClaimPath = path.join(claimsDir, 'claim-unreadable.json')
+    fs.mkdirSync(unreadableClaimPath)
+    const batchScanFail: QuoteCache = Object.create(null)
+    batchScanFail['entry-scan-fail'] = { role: 'in', text: 'scan-fail', ts: Date.now() }
+    store.mergeQuoteCacheEntries(batchScanFail)
+    assert.equal(store.getQuoteCacheEntry('entry-scan-fail'), null)
+    fs.rmdirSync(unreadableClaimPath)
+    store.mergeQuoteCacheEntries(batchScanFail)
+    assert.equal(store.getQuoteCacheEntry('entry-scan-fail')?.text, 'scan-fail')
+
     // Corrupt cache JSON is preserved for recovery before starting a fresh cache.
     fs.writeFileSync(cachePath, '{broken')
     const batchCorrupt: QuoteCache = Object.create(null)
@@ -1621,46 +1753,92 @@ test('quote cache recovers dead claims, respects live claims, handles read failu
     assert.equal(backups.length, 1)
     assert.equal(fs.readFileSync(path.join(root, backups[0]), 'utf-8'), '{broken')
 
-    // Transient read error (cache path is a directory) must not wipe/replace it.
-    fs.rmSync(cachePath, { force: true })
-    fs.mkdirSync(cachePath)
-    const batchSkip: QuoteCache = Object.create(null)
-    batchSkip['entry-skip'] = { role: 'in', text: 'skip', ts: Date.now() }
-    store.mergeQuoteCacheEntries(batchSkip)
-    assert.equal(fs.statSync(cachePath).isDirectory(), true)
-    fs.rmdirSync(cachePath)
+    // Genuine transient read error: history bytes must stay untouched and no backup appears.
+    const historyBatch: QuoteCache = Object.create(null)
+    historyBatch['entry-history'] = { role: 'in', text: 'history', ts: Date.now() }
+    store.mergeQuoteCacheEntries(historyBatch)
+    const beforeBytes = fs.readFileSync(cachePath)
+    const backupsBefore = fs
+      .readdirSync(root)
+      .filter((name) => name.startsWith('quote-cache.json.corrupt-')).length
+    const realReadFileSync = fs.readFileSync
+    let injected = false
+    const fsMutable = fs as unknown as { readFileSync: typeof fs.readFileSync }
+    fsMutable.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
+      const target = String(args[0])
+      if (!injected && target.endsWith('quote-cache.json')) {
+        injected = true
+        throw Object.assign(new Error('injected EACCES'), { code: 'EACCES' })
+      }
+      return (realReadFileSync as (...a: unknown[]) => unknown)(...args)
+    }) as typeof fs.readFileSync
+    try {
+      const batchSkip: QuoteCache = Object.create(null)
+      batchSkip['entry-skip'] = { role: 'in', text: 'skip', ts: Date.now() }
+      store.mergeQuoteCacheEntries(batchSkip)
+    } finally {
+      fsMutable.readFileSync = realReadFileSync
+    }
+    assert.equal(injected, true)
+    assert.deepEqual(fs.readFileSync(cachePath), beforeBytes)
+    assert.equal(store.getQuoteCacheEntry('entry-skip'), null)
+    assert.equal(store.getQuoteCacheEntry('entry-history')?.text, 'history')
+    assert.equal(
+      fs.readdirSync(root).filter((name) => name.startsWith('quote-cache.json.corrupt-')).length,
+      backupsBefore
+    )
 
-    // Account switch and logout clear previously cached chat text.
-    const batchKeep: QuoteCache = Object.create(null)
-    batchKeep['entry-old-account'] = { role: 'in', text: 'old account secret', ts: Date.now() }
-    store.mergeQuoteCacheEntries(batchKeep)
-    store.saveAccount({
+    // Bind writes to the current account login binding.
+    const accountA = {
       accountId: 'acc-A',
       botToken: 'tok-A',
       ownerUserId: 'owner',
       baseUrl: 'https://example.invalid',
       cdnBaseUrl: '',
-      savedAt: ''
-    })
-    assert.equal(store.getQuoteCacheEntry('entry-old-account')?.text, 'old account secret')
-    store.saveAccount({
+      savedAt: 't1'
+    }
+    const accountB = {
       accountId: 'acc-B',
       botToken: 'tok-B',
       ownerUserId: 'owner',
       baseUrl: 'https://example.invalid',
       cdnBaseUrl: '',
-      savedAt: ''
-    })
-    assert.equal(store.getQuoteCacheEntry('entry-old-account'), null)
+      savedAt: 't2'
+    }
+    const bindingA = quoteCacheBindingId(accountA)
+    const bindingB = quoteCacheBindingId(accountB)
+    store.saveAccount(accountA)
+    assert.equal(store.getQuoteCacheEntry('entry-history'), null)
     assert.deepEqual(
       fs.readdirSync(root).filter((name) => name.startsWith('quote-cache.json.corrupt-')),
       []
     )
-    const batchLogout: QuoteCache = Object.create(null)
-    batchLogout['entry-logout'] = { role: 'in', text: 'to be cleared', ts: Date.now() }
-    store.mergeQuoteCacheEntries(batchLogout)
+    const batchBoundA: QuoteCache = Object.create(null)
+    batchBoundA['entry-A'] = { role: 'in', text: 'bound A', ts: Date.now() }
+    store.mergeQuoteCacheEntries(batchBoundA, { bindingId: bindingA })
+    assert.equal(store.getQuoteCacheEntry('entry-A')?.text, 'bound A')
+
+    // Account switch clears old text; a delayed old-account write is rejected.
+    store.saveAccount(accountB)
+    assert.equal(store.getQuoteCacheEntry('entry-A'), null)
+    const delayedOld: QuoteCache = Object.create(null)
+    delayedOld['entry-old-late'] = { role: 'in', text: 'old late', ts: Date.now() }
+    store.mergeQuoteCacheEntries(delayedOld, { bindingId: bindingA })
+    assert.equal(store.getQuoteCacheEntry('entry-old-late'), null)
+    assert.equal(fs.existsSync(cachePath), false)
+    const batchBoundB: QuoteCache = Object.create(null)
+    batchBoundB['entry-B'] = { role: 'in', text: 'bound B', ts: Date.now() }
+    store.mergeQuoteCacheEntries(batchBoundB, { bindingId: bindingB })
+    assert.equal(store.getQuoteCacheEntry('entry-B')?.text, 'bound B')
+    const rawBound = JSON.parse(fs.readFileSync(cachePath, 'utf-8')) as QuoteCache
+    assert.equal(rawBound['entry-B']?.bindingId, bindingB)
+
+    // Logout clears cache; in-flight/stale writes with the old binding are rejected.
     store.clearAccount()
-    assert.equal(store.getQuoteCacheEntry('entry-logout'), null)
+    assert.equal(store.getQuoteCacheEntry('entry-B'), null)
+    assert.equal(fs.existsSync(cachePath), false)
+    store.mergeQuoteCacheEntries(batchBoundB, { bindingId: bindingB })
+    assert.equal(store.getQuoteCacheEntry('entry-B'), null)
     assert.equal(fs.existsSync(cachePath), false)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
@@ -1694,6 +1872,16 @@ test('CLI caches accepted chunks and text before a later chunk or attachment fai
           if (text === 'msgAttach') {
             res.writeHead(200, { 'Content-Type': 'application/json' })
             res.end('{"ret":0,"message_id":7541197000000000003}')
+            return
+          }
+          if (text === 'msgSkipped') {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end('{"ret":0,"message_id":7541197000000000004}')
+            return
+          }
+          if (text === 'msgAfterRecovery') {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end('{"ret":0,"message_id":7541197000000000005}')
             return
           }
           res.writeHead(500)
@@ -1770,8 +1958,203 @@ test('CLI caches accepted chunks and text before a later chunk or attachment fai
     assert.equal(cache['7541197000000000003']?.text, 'msgAttach')
     assert.equal(cache['7541197000000000001']?.text, '甲'.repeat(3600))
 
+    // CLI must also abort its cache write when the claim scan fails (unreadable claim path).
+    const claimsDir = path.join(root, 'quote-cache.claims')
+    fs.mkdirSync(claimsDir, { recursive: true })
+    const unreadableClaimPath = path.join(claimsDir, 'claim-unreadable.json')
+    fs.mkdirSync(unreadableClaimPath)
+    const skipped = await runCliArgs(['send', '--to', 'owner', '--text', 'msgSkipped'])
+    assert.equal(skipped.code, 0, skipped.stderr)
+    cache = JSON.parse(fs.readFileSync(path.join(root, 'quote-cache.json'), 'utf-8')) as Record<
+      string,
+      { text?: string }
+    >
+    assert.equal(cache['7541197000000000004'], undefined)
+    assert.equal(cache['7541197000000000001']?.text, '甲'.repeat(3600))
+    fs.rmdirSync(unreadableClaimPath)
+    const recovered = await runCliArgs(['send', '--to', 'owner', '--text', 'msgAfterRecovery'])
+    assert.equal(recovered.code, 0, recovered.stderr)
+    cache = JSON.parse(fs.readFileSync(path.join(root, 'quote-cache.json'), 'utf-8')) as Record<
+      string,
+      { text?: string }
+    >
+    assert.equal(cache['7541197000000000005']?.text, 'msgAfterRecovery')
+
     const logout = await runCliArgs(['logout'])
     assert.equal(logout.code, 0, logout.stderr)
+    assert.equal(fs.existsSync(path.join(root, 'quote-cache.json')), false)
+  } finally {
+    await new Promise<void>((resolve) => {
+      ;(server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.()
+      server.close(() => resolve())
+    })
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('delayed outbound response after account switch is rejected from quote cache', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-delayed-quote-'))
+    const outboundId = '7541199100000000011'
+    let markSendStarted: () => void = () => {}
+    const sendStarted = new Promise<void>((resolve) => {
+      markSendStarted = resolve
+    })
+    let resolveSend: (response: Response) => void = () => {}
+    const delayedResponse = new Promise<Response>((resolve) => {
+      resolveSend = resolve
+    })
+    let polls = 0
+    const bridge = new WeixinBridgeService({
+      stateDir: root,
+      runOrca(args) {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return JSON.stringify({ result: { bots: [{ id: 'b1', name: 'Entry', agent: 'antigravity' }] } })
+        }
+        if (args[0] === 'terminal' && args[1] === 'list') {
+          return JSON.stringify({
+            result: { terminals: [{ handle: 'term_bridge', title: 'WeChat Bridge', connected: true }] }
+          })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return JSON.stringify({ result: { messages: [] } })
+        }
+        throw new Error(`Unexpected orca command: ${args.join(' ')}`)
+      },
+      async fetchFn(url) {
+        if (String(url).endsWith('/getupdates')) {
+          if (polls++ === 0) {
+            return Response.json({
+              msgs: [
+                {
+                  message_id: '7541199100000000099',
+                  from_user_id: 'owner',
+                  message_type: 1,
+                  context_token: 'ctx-delay',
+                  item_list: [{ type: 1, text_item: { text: '/agents' } }]
+                }
+              ]
+            })
+          }
+          return Response.json({ msgs: [] })
+        }
+        if (String(url).endsWith('/sendmessage')) {
+          markSendStarted()
+          return await delayedResponse
+        }
+        return Response.json({ ret: 0 })
+      }
+    })
+    try {
+      bridge.store.saveAccount({
+        accountId: 'acc-old',
+        botToken: 'tok-old',
+        ownerUserId: 'owner',
+        baseUrl: 'https://example.invalid',
+        cdnBaseUrl: '',
+        savedAt: 't-old'
+      })
+      bridge.store.saveConfig({ routingMode: 'unified', entryBot: 'Entry', defaultBot: 'Entry' })
+      await bridge.start()
+      await sendStarted
+      // Switch account while the old-account sendmessage response is still in flight.
+      bridge.store.saveAccount({
+        accountId: 'acc-new',
+        botToken: 'tok-new',
+        ownerUserId: 'owner',
+        baseUrl: 'https://example.invalid',
+        cdnBaseUrl: '',
+        savedAt: 't-new'
+      })
+      resolveSend(new Response(`{"ret":0,"message_id":${outboundId}}`, { status: 200 }))
+      const deadline = Date.now() + 3000
+      while (
+        !bridge.store.getActivity(50).some((entry) => entry.direction === 'outbound' && entry.botName === 'Command') &&
+        Date.now() < deadline
+      ) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.equal(bridge.store.getQuoteCacheEntry(outboundId), null)
+      assert.equal(fs.existsSync(path.join(root, 'quote-cache.json')), false)
+      assert.equal(bridge.store.getAccount()?.accountId, 'acc-new')
+    } finally {
+      await bridge.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('CLI delayed send response after account switch is rejected from quote cache', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-cli-delay-'))
+  let markArrived: () => void = () => {}
+  const arrived = new Promise<void>((resolve) => {
+    markArrived = resolve
+  })
+  let releaseResponse: () => void = () => {}
+  const responseGate = new Promise<void>((resolve) => {
+    releaseResponse = resolve
+  })
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => {
+      body += String(chunk)
+    })
+    req.on('end', () => {
+      if (String(req.url || '').includes('sendmessage')) {
+        markArrived()
+        void responseGate.then(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end('{"ret":0,"message_id":7541199200000000011}')
+        })
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end('{"ret":0}')
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  const cliPath = path.resolve(__dirname, '../bin/orca-weixin.mjs')
+  try {
+    fs.writeFileSync(
+      path.join(root, 'account.json'),
+      JSON.stringify({
+        accountId: 'acc-cli-old',
+        botToken: 'tok-old',
+        ownerUserId: 'owner',
+        baseUrl: `http://127.0.0.1:${port}`,
+        cdnBaseUrl: '',
+        savedAt: 't-old'
+      })
+    )
+    const cliRun = new Promise<{ code: number; stderr: string }>((resolve) => {
+      execFile(
+        process.execPath,
+        [cliPath, 'send', '--to', 'owner', '--text', 'delayedMessage'],
+        { env: { ...process.env, ORCA_WEIXIN_STATE_DIR: root }, timeout: 15_000 },
+        (err, _stdout, stderr) => {
+          const rawCode = (err as { code?: unknown } | null)?.code
+          resolve({ code: err ? (typeof rawCode === 'number' ? rawCode : 1) : 0, stderr: String(stderr) })
+        }
+      )
+    })
+    await arrived
+    // Switch account before the in-flight sendmessage response arrives.
+    fs.writeFileSync(
+      path.join(root, 'account.json'),
+      JSON.stringify({
+        accountId: 'acc-cli-new',
+        botToken: 'tok-new',
+        ownerUserId: 'owner',
+        baseUrl: `http://127.0.0.1:${port}`,
+        cdnBaseUrl: '',
+        savedAt: 't-new'
+      })
+    )
+    releaseResponse()
+    const result = await cliRun
+    assert.equal(result.code, 0, result.stderr)
     assert.equal(fs.existsSync(path.join(root, 'quote-cache.json')), false)
   } finally {
     await new Promise<void>((resolve) => {

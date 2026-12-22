@@ -45,6 +45,7 @@ import {
 } from './routing'
 import {
   StateStore,
+  quoteCacheBindingId,
   type AccountRecord,
   type PendingReqEntry,
   type PendingReqMeta,
@@ -465,8 +466,11 @@ export class WeixinBridgeService {
     msg: WeixinMessage,
     text: string,
     mediaItems: WeixinMessageItem[],
-    downloaded: DownloadedMedia[]
+    downloaded: DownloadedMedia[],
+    account: AccountRecord
   ): void {
+    const bindingId = quoteCacheBindingId(account)
+    if (!bindingId) return
     const ids: string[] = []
     const addId = (value: unknown) => {
       let id = ''
@@ -489,44 +493,50 @@ export class WeixinBridgeService {
       role: 'in',
       text,
       ts: Date.now(),
+      bindingId,
       ...(mediaKind ? { mediaKind } : {}),
       ...(fileName ? { fileName } : {})
     }
     if (!entry.text && !entry.mediaKind) return
     const entries: QuoteCache = Object.create(null) as QuoteCache
     for (const id of ids) entries[id] = entry
-    this.store.mergeQuoteCacheEntries(entries)
+    this.store.mergeQuoteCacheEntries(entries, { bindingId })
   }
 
   private cacheOutboundTextResults(
     results: Array<{ serverMessageId?: string; text?: string }>,
-    fallbackText?: string
+    fallbackText: string | undefined,
+    bindingId: string
   ): void {
+    if (!bindingId) return
     const entries: QuoteCache = Object.create(null) as QuoteCache
     const now = Date.now()
     for (const result of results) {
       const id = typeof result.serverMessageId === 'string' ? result.serverMessageId.trim() : ''
       if (!id) continue
       const text = typeof result.text === 'string' ? result.text : (fallbackText ?? '')
-      entries[id] = { role: 'out', text, ts: now }
+      entries[id] = { role: 'out', text, ts: now, bindingId }
     }
-    if (Object.keys(entries).length > 0) this.store.mergeQuoteCacheEntries(entries)
+    if (Object.keys(entries).length > 0) this.store.mergeQuoteCacheEntries(entries, { bindingId })
   }
 
   private async sendTextCached(
     opts: Parameters<typeof sendText>[0]
   ): Promise<Awaited<ReturnType<typeof sendText>>> {
+    // Capture the binding before sending so a logout/account switch during the network round-trip
+    // rejects this stale write inside the cache critical section.
+    const bindingId = quoteCacheBindingId(this.store.getAccount())
     let cachedOnSent = false
     const results = await sendText({
       ...opts,
       onSent: (result) => {
         cachedOnSent = true
-        this.cacheOutboundTextResults([result], opts.text)
+        this.cacheOutboundTextResults([result], opts.text, bindingId)
         opts.onSent?.(result)
       }
     })
     // If no per-chunk callback fired (defensive), still persist the complete result set.
-    if (!cachedOnSent) this.cacheOutboundTextResults(results, opts.text)
+    if (!cachedOnSent) this.cacheOutboundTextResults(results, opts.text, bindingId)
     return results
   }
 
@@ -1045,7 +1055,9 @@ export class WeixinBridgeService {
 
       if (resp.status === 'confirmed' && resp.bot_token) {
         const saved: AccountRecord = {
-          accountId: resp.ilink_bot_id || 'clawbot',
+          accountId:
+            resp.ilink_bot_id ||
+            `clawbot-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`,
           botToken: resp.bot_token,
           baseUrl: resp.baseurl || DEFAULT_BASE_URL,
           cdnBaseUrl: DEFAULT_CDN_BASE_URL,
@@ -1550,7 +1562,7 @@ export class WeixinBridgeService {
               this.log(`Media download failed: ${String(err)}`)
             }
           }
-          this.cacheInboundQuote(msg, text, mediaItems, downloaded)
+          this.cacheInboundQuote(msg, text, mediaItems, downloaded, account)
 
           if (!text && downloaded.length === 0) continue
 
