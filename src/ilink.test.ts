@@ -261,6 +261,147 @@ test('sendText returns per-chunk text and serverMessageId for long replies', asy
   assert.equal(results[1].text, '乙'.repeat(80))
 })
 
+test('sendText reports each accepted chunk before a later chunk fails', async () => {
+  const text = '甲'.repeat(3600) + '乙'.repeat(80)
+  const sent: Array<{ id?: string; text: string }> = []
+  let calls = 0
+  const mockFetch: FetchLike = async (input) => {
+    const url = String(input)
+    if (url.includes('ilink/bot/sendmessage')) {
+      calls += 1
+      if (calls === 1) {
+        return new Response('{"ret":0,"message_id":9007199254740993003}', { status: 200 })
+      }
+      return new Response('server failure', { status: 500 })
+    }
+    return new Response('{}', { status: 200 })
+  }
+
+  let caught: unknown = null
+  try {
+    await sendText({
+      token: 'tok',
+      to: 'owner',
+      text,
+      fetchFn: mockFetch,
+      onSent: (result) => sent.push({ id: result.serverMessageId, text: result.text })
+    })
+  } catch (err) {
+    caught = err
+  }
+  assert.ok(caught, 'second chunk failure should still reject')
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].id, '9007199254740993003')
+  assert.equal(sent[0].text, '甲'.repeat(3600))
+})
+
+test('reconstructPartialQuote requires md5 verification for ambiguous boundary candidates', () => {
+  // Without md5, a single unambiguous boundary candidate is accepted.
+  assert.equal(reconstructPartialQuote('prefix[selected]suffix', { start: '[', end: ']' }), '[selected]')
+  // Repeated boundary chars without md5 are ambiguous and must fail.
+  assert.equal(reconstructPartialQuote('甲甲A甲B甲', { start: '甲', end: '甲' }), null)
+  // Non-integer / invalid indices are ignored instead of being trusted.
+  assert.equal(
+    reconstructPartialQuote('甲甲甲', { start: '甲', end: '甲', startindex: 0.5, endindex: 2 }),
+    null
+  )
+  // Emoji boundaries + multiline selection with md5.
+  const emojiSource = '😀abc😀第一行\n第二行😀'
+  const emojiSelected = '😀第一行\n第二行😀'
+  const emojiMd5 = crypto.createHash('md5').update(emojiSelected, 'utf-8').digest('hex')
+  assert.equal(
+    reconstructPartialQuote(emojiSource, { start: '😀', end: '😀', quotemd5: emojiMd5 }),
+    emojiSelected
+  )
+  // Candidate cap: millions of repeated-char candidates must stop and return null.
+  assert.equal(
+    reconstructPartialQuote('甲'.repeat(210), {
+      start: '甲',
+      end: '甲',
+      quotemd5: '00000000000000000000000000000000'
+    }),
+    null
+  )
+  // Oversized source text is rejected before scanning.
+  assert.equal(
+    reconstructPartialQuote('甲'.repeat(16_001), {
+      start: '甲',
+      end: '甲',
+      quotemd5: crypto.createHash('md5').update('甲甲', 'utf-8').digest('hex')
+    }),
+    null
+  )
+})
+
+test('extractMessageContent keeps quote and quoteSummary aligned across multiple ref items', () => {
+  const inlineThenId = extractMessageContent({
+    item_list: [
+      {
+        type: MessageItemType.TEXT,
+        text_item: { text: 'q' },
+        ref_msg: { title: '旧内联', message_item: { text_item: { text: '旧正文' } } }
+      },
+      {
+        type: MessageItemType.TEXT,
+        text_item: { text: '' },
+        ref_msg: { message_item: { msg_id: '999' } }
+      }
+    ]
+  })
+  assert.equal(inlineThenId.quoteSummary, '旧内联 | 旧正文')
+  assert.equal(inlineThenId.quote?.summary, '旧内联 | 旧正文')
+
+  const idThenInline = extractMessageContent({
+    item_list: [
+      {
+        type: MessageItemType.TEXT,
+        text_item: { text: 'q' },
+        ref_msg: { message_item: { msg_id: '999' } }
+      },
+      {
+        type: MessageItemType.TEXT,
+        text_item: { text: '' },
+        ref_msg: { title: '后到内联', message_item: { text_item: { text: '后到正文' } } }
+      }
+    ]
+  })
+  assert.equal(idThenInline.quoteSummary, '后到内联 | 后到正文')
+  assert.equal(idThenInline.quote?.summary, '后到内联 | 后到正文')
+
+  const onlyIds = extractMessageContent({
+    item_list: [
+      {
+        type: MessageItemType.TEXT,
+        text_item: { text: 'q' },
+        ref_msg: { message_item: { msg_id: 'first-id' } }
+      },
+      {
+        type: MessageItemType.TEXT,
+        text_item: { text: '' },
+        ref_msg: { message_item: { msg_id: 'second-id' } }
+      }
+    ]
+  })
+  assert.equal(onlyIds.quoteSummary, '')
+  assert.equal(onlyIds.quote?.summary, '')
+  assert.equal(onlyIds.quote?.refId, 'first-id')
+
+  // Non-string fields from untrusted payloads must not throw.
+  const nonString = extractMessageContent({
+    item_list: [
+      {
+        type: MessageItemType.TEXT,
+        text_item: { text: 'q' },
+        ref_msg: {
+          title: 123 as unknown as string,
+          message_item: { text_item: { text: { bad: true } as unknown as string } }
+        }
+      }
+    ]
+  })
+  assert.equal(nonString.quoteSummary, '')
+})
+
 test('AES-128-ECB encryption, key parsing, media upload & inbound download roundtrip', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-weixin-ilink-'))
   try {

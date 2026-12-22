@@ -1,5 +1,5 @@
 import crypto from 'node:crypto'
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -1226,9 +1226,10 @@ test('quote cache prunes expired entries and keeps at most the newest 2000', () 
   }
 })
 
-test('CLI send writes quote cache and concurrent CLI sends merge without losing entries', async () => {
+test('CLI send writes quote cache and concurrent CLI/plugin writers merge without losing entries', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-cli-quote-'))
   const received: Array<{ text: string; to: string }> = []
+  let pendingResponses: Array<() => void> = []
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', (chunk) => {
@@ -1247,8 +1248,18 @@ test('CLI send writes quote cache and concurrent CLI sends merge without losing 
             : text.includes('B')
               ? '7541196000000000002'
               : '7541196000000000003'
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(`{"ret":0,"message_id":${id}}`)
+          pendingResponses.push(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(`{"ret":0,"message_id":${id}}`)
+          })
+          if (pendingResponses.length >= 3) {
+            const batch = pendingResponses
+            pendingResponses = []
+            // Release all competing CLI writers together so their cache writes race.
+            setTimeout(() => {
+              for (const respond of batch) respond()
+            }, 10)
+          }
           return
         }
         res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -1292,9 +1303,19 @@ test('CLI send writes quote cache and concurrent CLI sends merge without losing 
         savedAt: ''
       })
     )
-    const results = await Promise.all([runCli('msgA'), runCli('msgB'), runCli('msgC')])
-    for (const result of results) {
-      assert.equal(result.code, 0, result.stderr)
+    const store = new StateStore(root)
+    const pluginWrites = (async () => {
+      for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 5))
+        const batch: QuoteCache = Object.create(null)
+        batch[`plugin-${i}`] = { role: 'in', text: `plugin msg ${i}`, ts: Date.now() }
+        store.mergeQuoteCacheEntries(batch)
+      }
+    })()
+    const results = await Promise.all([runCli('msgA'), runCli('msgB'), runCli('msgC'), pluginWrites])
+    for (const result of results.slice(0, 3)) {
+      const cliResult = result as { code: number; stderr: string }
+      assert.equal(cliResult.code, 0, cliResult.stderr)
     }
     const cache = JSON.parse(fs.readFileSync(path.join(root, 'quote-cache.json'), 'utf-8')) as Record<
       string,
@@ -1304,7 +1325,454 @@ test('CLI send writes quote cache and concurrent CLI sends merge without losing 
     assert.equal(cache['7541196000000000001']?.text, 'msgA')
     assert.equal(cache['7541196000000000002']?.text, 'msgB')
     assert.equal(cache['7541196000000000003']?.text, 'msgC')
+    for (let i = 0; i < 30; i++) {
+      assert.equal(cache[`plugin-${i}`]?.text, `plugin msg ${i}`)
+    }
     assert.equal(received.length, 3)
+  } finally {
+    await new Promise<void>((resolve) => {
+      ;(server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.()
+      server.close(() => resolve())
+    })
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('partial quote reconstruction failure never forwards unselected full text', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-partial-safe-'))
+    const prompts: string[] = []
+    const fullText = '第一段绝密内容，第二段隐私文本。'
+    const spaceText = '前文 后文'
+    const repeatedText = '甲'.repeat(210)
+    let polls = 0
+    const bridge = new WeixinBridgeService({
+      stateDir: root,
+      runOrca(args) {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return JSON.stringify({ result: { bots: [{ id: 'b1', name: 'Entry', agent: 'antigravity' }] } })
+        }
+        if (args[0] === 'terminal' && args[1] === 'list') {
+          return JSON.stringify({
+            result: { terminals: [{ handle: 'term_bridge', title: 'WeChat Bridge', connected: true }] }
+          })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'send') {
+          const bodyIdx = args.indexOf('--body-file')
+          if (bodyIdx !== -1 && args[bodyIdx + 1]) {
+            prompts.push(fs.readFileSync(args[bodyIdx + 1], 'utf-8'))
+          }
+          return JSON.stringify({ result: { messageId: `msg_partial_${prompts.length}` } })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return JSON.stringify({ result: { messages: [] } })
+        }
+        throw new Error(`Unexpected orca command: ${args.join(' ')}`)
+      },
+      async fetchFn(url) {
+        if (String(url).endsWith('/getupdates')) {
+          if (polls++ === 0) {
+            return Response.json({
+              msgs: [
+                {
+                  message_id: '7541198000000000001',
+                  from_user_id: 'owner',
+                  message_type: 1,
+                  context_token: 'ctx',
+                  item_list: [
+                    {
+                      type: 1,
+                      ref_msg: {
+                        message_item: { msg_id: 'id-full' },
+                        partial_text: {
+                          start: '第',
+                          end: '，',
+                          startindex: 0,
+                          endindex: 0,
+                          quotemd5: '00000000000000000000000000000000'
+                        }
+                      },
+                      text_item: { text: '局部md5不匹配' }
+                    }
+                  ]
+                },
+                {
+                  message_id: '7541198000000000002',
+                  from_user_id: 'owner',
+                  message_type: 1,
+                  context_token: 'ctx',
+                  item_list: [
+                    {
+                      type: 1,
+                      ref_msg: {
+                        message_item: { msg_id: 'id-space' },
+                        partial_text: {
+                          start: ' ',
+                          end: ' ',
+                          startindex: 0,
+                          endindex: 0,
+                          quotemd5: crypto.createHash('md5').update(' ', 'utf-8').digest('hex')
+                        }
+                      },
+                      text_item: { text: '局部纯空白' }
+                    }
+                  ]
+                },
+                {
+                  message_id: '7541198000000000003',
+                  from_user_id: 'owner',
+                  message_type: 1,
+                  context_token: 'ctx',
+                  item_list: [
+                    {
+                      type: 1,
+                      ref_msg: {
+                        message_item: { msg_id: 'id-rep' },
+                        partial_text: {
+                          start: '甲',
+                          end: '甲',
+                          startindex: 0,
+                          endindex: 0,
+                          quotemd5: '00000000000000000000000000000000'
+                        }
+                      },
+                      text_item: { text: '局部候选耗尽' }
+                    }
+                  ]
+                }
+              ]
+            })
+          }
+          return Response.json({ msgs: [] })
+        }
+        return Response.json({ ret: 0 })
+      }
+    })
+    try {
+      bridge.store.saveAccount({
+        accountId: 'acc-safe',
+        botToken: 'tok-safe',
+        ownerUserId: 'owner',
+        baseUrl: 'https://example.invalid',
+        cdnBaseUrl: '',
+        savedAt: ''
+      })
+      bridge.store.saveConfig({ routingMode: 'unified', entryBot: 'Entry', defaultBot: 'Entry' })
+      const seed: QuoteCache = Object.create(null)
+      seed['id-full'] = { role: 'in', text: fullText, ts: Date.now() }
+      seed['id-space'] = { role: 'in', text: spaceText, ts: Date.now() }
+      seed['id-rep'] = { role: 'in', text: repeatedText, ts: Date.now() }
+      bridge.store.mergeQuoteCacheEntries(seed)
+      await bridge.start()
+      const deadline = Date.now() + 4000
+      while (prompts.length < 3 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.equal(prompts.length, 3)
+      assert.ok(prompts[0].includes('> 引用：（未能还原被引用的局部内容，id=id-full）'))
+      assert.ok(prompts[1].includes('> 引用：（未能还原被引用的局部内容，id=id-space）'))
+      assert.ok(prompts[2].includes('> 引用：（未能还原被引用的局部内容，id=id-rep）'))
+      for (const prompt of prompts) {
+        assert.ok(!prompt.includes('绝密'), 'must not leak unselected full text')
+        assert.ok(!prompt.includes('前文'), 'whitespace-only selection must not fall back to full text')
+        assert.ok(!prompt.includes('甲甲'), 'candidate exhaustion must not fall back to full text')
+      }
+    } finally {
+      await bridge.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('outbound split failure still caches chunks accepted before the failure', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-split-fail-'))
+    const bots = Array.from({ length: 100 }, (_, i) => ({
+      id: `b${i}`,
+      name: `Bot${String(i).padStart(3, '0')}_${'x'.repeat(30)}`,
+      agent: 'antigravity'
+    }))
+    const entryBot = bots[0].name
+    const expectedReply = formatAgentsListReply({
+      routingMode: 'unified',
+      entryBot,
+      defaultBot: entryBot,
+      bots
+    })
+    const chunks = splitLongText(expectedReply)
+    assert.ok(chunks.length >= 2)
+    let polls = 0
+    let sendAttempts = 0
+    const bridge = new WeixinBridgeService({
+      stateDir: root,
+      runOrca(args) {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return JSON.stringify({ result: { bots } })
+        }
+        if (args[0] === 'terminal' && args[1] === 'list') {
+          return JSON.stringify({
+            result: { terminals: [{ handle: 'term_bridge', title: 'WeChat Bridge', connected: true }] }
+          })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return JSON.stringify({ result: { messages: [] } })
+        }
+        throw new Error(`Unexpected orca command: ${args.join(' ')}`)
+      },
+      async fetchFn(url) {
+        if (String(url).endsWith('/getupdates')) {
+          if (polls++ === 0) {
+            return Response.json({
+              msgs: [
+                {
+                  message_id: '7541199000000000099',
+                  from_user_id: 'owner',
+                  message_type: 1,
+                  context_token: 'ctx-split-fail',
+                  item_list: [{ type: 1, text_item: { text: '/agents' } }]
+                }
+              ]
+            })
+          }
+          return Response.json({ msgs: [] })
+        }
+        if (String(url).endsWith('/sendmessage')) {
+          sendAttempts += 1
+          if (sendAttempts === 1) {
+            return new Response('{"ret":0,"message_id":7541199000000000011}', { status: 200 })
+          }
+          return new Response('server failure', { status: 500 })
+        }
+        return Response.json({ ret: 0 })
+      }
+    })
+    try {
+      bridge.store.saveAccount({
+        accountId: 'acc-split-fail',
+        botToken: 'tok-split-fail',
+        ownerUserId: 'owner',
+        baseUrl: 'https://example.invalid',
+        cdnBaseUrl: '',
+        savedAt: ''
+      })
+      bridge.store.saveConfig({ routingMode: 'unified', entryBot, defaultBot: entryBot })
+      await bridge.start()
+      const deadline = Date.now() + 4000
+      while (
+        (sendAttempts < 2 || !bridge.store.getQuoteCacheEntry('7541199000000000011')) &&
+        Date.now() < deadline
+      ) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.ok(sendAttempts >= 2)
+      assert.equal(bridge.store.getQuoteCacheEntry('7541199000000000011')?.text, chunks[0])
+      assert.equal(bridge.store.getQuoteCacheEntry('7541199000000000012'), null)
+    } finally {
+      await bridge.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('quote cache recovers dead claims, respects live claims, handles read failures, and clears on account change/logout', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-quote-lock-'))
+  const store = new StateStore(root)
+  const claimsDir = path.join(root, 'quote-cache.claims')
+  const cachePath = path.join(root, 'quote-cache.json')
+  try {
+    fs.mkdirSync(claimsDir, { recursive: true })
+
+    // A claim owned by a dead process is recovered instead of deadlocking writers.
+    const deadChild = spawnSync(process.execPath, ['-e', ''], { stdio: 'ignore' })
+    const deadPid = typeof deadChild.pid === 'number' && deadChild.pid > 0 ? deadChild.pid : 999999
+    const deadClaimPath = path.join(claimsDir, `claim-dead-${deadPid}.json`)
+    fs.writeFileSync(
+      deadClaimPath,
+      JSON.stringify({ id: `dead-${deadPid}`, pid: deadPid, choosing: false, number: 1, ts: Date.now() })
+    )
+    const batchA: QuoteCache = Object.create(null)
+    batchA['entry-a'] = { role: 'in', text: 'alpha', ts: Date.now() }
+    store.mergeQuoteCacheEntries(batchA)
+    assert.equal(store.getQuoteCacheEntry('entry-a')?.text, 'alpha')
+    assert.equal(fs.existsSync(deadClaimPath), false)
+
+    // A live claim is never stolen: writers wait, time out and skip instead of corrupting.
+    const liveClaimPath = path.join(claimsDir, 'claim-live-test.json')
+    fs.writeFileSync(
+      liveClaimPath,
+      JSON.stringify({ id: 'live-test', pid: process.pid, choosing: false, number: 1, ts: Date.now() })
+    )
+    const batchBlocked: QuoteCache = Object.create(null)
+    batchBlocked['entry-blocked'] = { role: 'in', text: 'blocked', ts: Date.now() }
+    store.mergeQuoteCacheEntries(batchBlocked)
+    assert.equal(store.getQuoteCacheEntry('entry-blocked'), null)
+    assert.equal(fs.existsSync(liveClaimPath), true)
+    fs.unlinkSync(liveClaimPath)
+    store.mergeQuoteCacheEntries(batchBlocked)
+    assert.equal(store.getQuoteCacheEntry('entry-blocked')?.text, 'blocked')
+
+    // Corrupt cache JSON is preserved for recovery before starting a fresh cache.
+    fs.writeFileSync(cachePath, '{broken')
+    const batchCorrupt: QuoteCache = Object.create(null)
+    batchCorrupt['entry-after-corrupt'] = { role: 'in', text: 'recovered', ts: Date.now() }
+    store.mergeQuoteCacheEntries(batchCorrupt)
+    assert.equal(store.getQuoteCacheEntry('entry-after-corrupt')?.text, 'recovered')
+    const backups = fs.readdirSync(root).filter((name) => name.startsWith('quote-cache.json.corrupt-'))
+    assert.equal(backups.length, 1)
+    assert.equal(fs.readFileSync(path.join(root, backups[0]), 'utf-8'), '{broken')
+
+    // Transient read error (cache path is a directory) must not wipe/replace it.
+    fs.rmSync(cachePath, { force: true })
+    fs.mkdirSync(cachePath)
+    const batchSkip: QuoteCache = Object.create(null)
+    batchSkip['entry-skip'] = { role: 'in', text: 'skip', ts: Date.now() }
+    store.mergeQuoteCacheEntries(batchSkip)
+    assert.equal(fs.statSync(cachePath).isDirectory(), true)
+    fs.rmdirSync(cachePath)
+
+    // Account switch and logout clear previously cached chat text.
+    const batchKeep: QuoteCache = Object.create(null)
+    batchKeep['entry-old-account'] = { role: 'in', text: 'old account secret', ts: Date.now() }
+    store.mergeQuoteCacheEntries(batchKeep)
+    store.saveAccount({
+      accountId: 'acc-A',
+      botToken: 'tok-A',
+      ownerUserId: 'owner',
+      baseUrl: 'https://example.invalid',
+      cdnBaseUrl: '',
+      savedAt: ''
+    })
+    assert.equal(store.getQuoteCacheEntry('entry-old-account')?.text, 'old account secret')
+    store.saveAccount({
+      accountId: 'acc-B',
+      botToken: 'tok-B',
+      ownerUserId: 'owner',
+      baseUrl: 'https://example.invalid',
+      cdnBaseUrl: '',
+      savedAt: ''
+    })
+    assert.equal(store.getQuoteCacheEntry('entry-old-account'), null)
+    assert.deepEqual(
+      fs.readdirSync(root).filter((name) => name.startsWith('quote-cache.json.corrupt-')),
+      []
+    )
+    const batchLogout: QuoteCache = Object.create(null)
+    batchLogout['entry-logout'] = { role: 'in', text: 'to be cleared', ts: Date.now() }
+    store.mergeQuoteCacheEntries(batchLogout)
+    store.clearAccount()
+    assert.equal(store.getQuoteCacheEntry('entry-logout'), null)
+    assert.equal(fs.existsSync(cachePath), false)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('CLI caches accepted chunks and text before a later chunk or attachment failure, and logout clears cache', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-cli-fail-'))
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => {
+      body += String(chunk)
+    })
+    req.on('end', () => {
+      try {
+        if (String(req.url || '').includes('sendmessage')) {
+          const payload = JSON.parse(body) as {
+            msg?: { item_list?: Array<{ text_item?: { text?: string } }> }
+          }
+          const text = String(payload.msg?.item_list?.[0]?.text_item?.text ?? '')
+          if (text.startsWith('甲')) {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end('{"ret":0,"message_id":7541197000000000001}')
+            return
+          }
+          if (text.startsWith('乙')) {
+            res.writeHead(500)
+            res.end('chunk failure')
+            return
+          }
+          if (text === 'msgAttach') {
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end('{"ret":0,"message_id":7541197000000000003}')
+            return
+          }
+          res.writeHead(500)
+          res.end('unexpected')
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end('{"ret":0}')
+      } catch {
+        res.writeHead(500)
+        res.end('error')
+      }
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  const cliPath = path.resolve(__dirname, '../bin/orca-weixin.mjs')
+  const runCliArgs = (args: string[]) =>
+    new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+      execFile(
+        process.execPath,
+        [cliPath, ...args],
+        { env: { ...process.env, ORCA_WEIXIN_STATE_DIR: root }, timeout: 15_000 },
+        (err, stdout, stderr) => {
+          const rawCode = (err as { code?: unknown } | null)?.code
+          resolve({
+            code: err ? (typeof rawCode === 'number' ? rawCode : 1) : 0,
+            stdout: String(stdout),
+            stderr: String(stderr)
+          })
+        }
+      )
+    })
+
+  try {
+    fs.writeFileSync(
+      path.join(root, 'account.json'),
+      JSON.stringify({
+        accountId: 'acc-cli-fail',
+        botToken: 'tok-cli-fail',
+        ownerUserId: 'owner',
+        baseUrl: `http://127.0.0.1:${port}`,
+        cdnBaseUrl: '',
+        savedAt: ''
+      })
+    )
+    const longTextPath = path.join(root, 'long.txt')
+    fs.writeFileSync(longTextPath, '甲'.repeat(3600) + '乙'.repeat(80))
+
+    const chunkFail = await runCliArgs(['send', '--to', 'owner', '--text-file', longTextPath])
+    assert.notEqual(chunkFail.code, 0)
+    let cache = JSON.parse(fs.readFileSync(path.join(root, 'quote-cache.json'), 'utf-8')) as Record<
+      string,
+      { text?: string }
+    >
+    assert.equal(cache['7541197000000000001']?.text, '甲'.repeat(3600))
+    assert.equal(cache['7541197000000000002'], undefined)
+
+    const attachFail = await runCliArgs([
+      'send',
+      '--to',
+      'owner',
+      '--text',
+      'msgAttach',
+      '--file',
+      path.join(root, 'missing.bin')
+    ])
+    assert.notEqual(attachFail.code, 0)
+    cache = JSON.parse(fs.readFileSync(path.join(root, 'quote-cache.json'), 'utf-8')) as Record<
+      string,
+      { text?: string }
+    >
+    assert.equal(cache['7541197000000000003']?.text, 'msgAttach')
+    assert.equal(cache['7541197000000000001']?.text, '甲'.repeat(3600))
+
+    const logout = await runCliArgs(['logout'])
+    assert.equal(logout.code, 0, logout.stderr)
+    assert.equal(fs.existsSync(path.join(root, 'quote-cache.json')), false)
   } finally {
     await new Promise<void>((resolve) => {
       ;(server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.()

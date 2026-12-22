@@ -170,6 +170,17 @@ export interface SentTextResult {
   text: string
 }
 
+export interface SendTextOptions {
+  baseUrl?: string
+  token: string
+  to: string
+  text: string
+  contextToken?: string
+  fetchFn?: FetchLike
+  /** Called as soon as each chunk is accepted, so a later chunk failure cannot lose earlier IDs. */
+  onSent?: (result: SentTextResult) => void
+}
+
 export function buildBaseInfo(): { channel_version: string; bot_agent: string } {
   return {
     channel_version: CHANNEL_VERSION,
@@ -580,15 +591,8 @@ export async function sendMessageItem(opts: {
   return { clientId, serverMessageId: resp.message_id }
 }
 
-export async function sendText(opts: {
-  baseUrl?: string
-  token: string
-  to: string
-  text: string
-  contextToken?: string
-  fetchFn?: FetchLike
-}): Promise<SentTextResult[]> {
-  const { baseUrl = DEFAULT_BASE_URL, token, to, text, contextToken, fetchFn = fetch } = opts
+export async function sendText(opts: SendTextOptions): Promise<SentTextResult[]> {
+  const { baseUrl = DEFAULT_BASE_URL, token, to, text, contextToken, fetchFn = fetch, onSent } = opts
   const chunks = splitLongText(String(text ?? '').trim())
   const results: SentTextResult[] = []
   for (const chunk of chunks) {
@@ -601,7 +605,13 @@ export async function sendText(opts: {
       contextToken,
       fetchFn
     })
-    results.push({ ...r, text: chunk })
+    const result: SentTextResult = { ...r, text: chunk }
+    results.push(result)
+    if (onSent) {
+      try {
+        onSent(result)
+      } catch {}
+    }
   }
   return results
 }
@@ -858,28 +868,37 @@ function md5Hex(text: string): string {
  * Reconstructs a partial-quote selection from the cached full message text.
  * Current WeChat clients send only boundary characters plus quotemd5 (startindex/endindex
  * are commonly 0), so every candidate between start/end boundary pairs is verified by MD5.
+ * Without quotemd5 only a single unambiguous boundary candidate is accepted; startindex/endindex
+ * act as a candidate hint, not as proof, because their exact protocol semantics are unverified.
  */
 export function reconstructPartialQuote(
   fullText: string,
   partial: RefMessagePartialText | undefined | null
 ): string | null {
   if (typeof fullText !== 'string' || !fullText) return null
+  if (fullText.length > 16_000) return null
   if (!partial || typeof partial !== 'object') return null
   const start = typeof partial.start === 'string' ? partial.start : ''
   const end = typeof partial.end === 'string' ? partial.end : ''
   const expectedMd5 = typeof partial.quotemd5 === 'string' ? partial.quotemd5.trim().toLowerCase() : ''
 
-  // Use explicit indices only when they agree with the boundary characters (and MD5 if present).
+  let indexHint: string | null = null
   if (
     typeof partial.startindex === 'number' &&
     typeof partial.endindex === 'number' &&
+    Number.isInteger(partial.startindex) &&
+    Number.isInteger(partial.endindex) &&
     partial.startindex >= 0 &&
     partial.endindex > partial.startindex &&
     partial.endindex <= fullText.length
   ) {
     const indexed = fullText.slice(partial.startindex, partial.endindex)
     if ((!start || indexed.startsWith(start)) && (!end || indexed.endsWith(end))) {
-      if (!expectedMd5 || md5Hex(indexed) === expectedMd5) return indexed
+      if (expectedMd5) {
+        if (md5Hex(indexed) === expectedMd5) return indexed
+      } else {
+        indexHint = indexed
+      }
     }
   }
 
@@ -887,18 +906,29 @@ export function reconstructPartialQuote(
   let startPos = fullText.indexOf(start)
   let checked = 0
   const maxCandidates = 20_000
+  let firstCandidate: string | null = null
+  let hasDistinctCandidates = false
   while (startPos !== -1) {
     let endPos = fullText.indexOf(end, startPos)
     while (endPos !== -1) {
       const candidate = fullText.slice(startPos, endPos + end.length)
-      if (!expectedMd5 || md5Hex(candidate) === expectedMd5) return candidate
-      checked++
+      if (expectedMd5) {
+        if (md5Hex(candidate) === expectedMd5) return candidate
+      } else if (indexHint !== null) {
+        if (candidate === indexHint) return candidate
+      } else if (firstCandidate === null) {
+        firstCandidate = candidate
+      } else if (candidate !== firstCandidate) {
+        hasDistinctCandidates = true
+      }
+      checked += 1
       if (checked >= maxCandidates) return null
       endPos = fullText.indexOf(end, endPos + 1)
     }
     startPos = fullText.indexOf(start, startPos + 1)
   }
-  return null
+  if (expectedMd5 || indexHint !== null) return null
+  return hasDistinctCandidates ? null : firstCandidate
 }
 
 export function extractMessageContent(msg: WeixinMessage): ExtractedMessageContent {
@@ -911,29 +941,35 @@ export function extractMessageContent(msg: WeixinMessage): ExtractedMessageConte
     if (item.ref_msg) {
       const ref = item.ref_msg
       const parts: string[] = []
-      if (ref.title?.trim()) parts.push(ref.title.trim())
-      if (ref.message_item?.text_item?.text) {
-        parts.push(ref.message_item.text_item.text)
+      if (typeof ref.title === 'string' && ref.title.trim()) parts.push(ref.title.trim())
+      const inlineText = ref.message_item?.text_item?.text
+      if (typeof inlineText === 'string' && inlineText) {
+        parts.push(inlineText)
       }
       const inlineSummary = parts.join(' | ')
-      if (inlineSummary) quoteSummary = inlineSummary
       const refId =
         normalizeRefId(ref.message_item?.msg_id) ??
         normalizeRefId(ref.svr_id) ??
         normalizeRefId(ref.msg_id)
       const partial = parsePartialText(ref.partial_text)
-      if (refId || inlineSummary || partial) {
-        quote = {
+      if (inlineSummary || refId || partial) {
+        const candidate: ExtractedQuote = {
           ...(refId ? { refId } : {}),
           summary: inlineSummary,
           ...(partial ? { partial } : {})
+        }
+        if (inlineSummary) {
+          quoteSummary = inlineSummary
+          quote = candidate
+        } else if (!quote) {
+          quote = candidate
         }
       }
     }
     if (item.type === MessageItemType.TEXT && item.text_item?.text != null) {
       texts.push(String(item.text_item.text))
     } else if (item.type === MessageItemType.VOICE) {
-      if (item.voice_item?.text) {
+      if (typeof item.voice_item?.text === 'string' && item.voice_item.text) {
         texts.push(`[语音转文字] ${item.voice_item.text}`)
       } else {
         texts.push('[收到一条语音消息，微信未附带转写文本]')

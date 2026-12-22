@@ -48,6 +48,7 @@ import {
   type AccountRecord,
   type PendingReqEntry,
   type PendingReqMeta,
+  type QuoteCache,
   type QuoteCacheEntry,
   type QuoteMediaKind
 } from './state'
@@ -450,10 +451,10 @@ export class WeixinBridgeService {
     if (!entry) return `（未能从本地缓存还原被引用消息，id=${refId}）`
     if (quote.partial) {
       const selected = reconstructPartialQuote(entry.text ?? '', quote.partial)
-      if (selected !== null) {
-        const trimmed = selected.trim()
-        if (trimmed) return trimmed
-      }
+      const trimmed = selected?.trim() ?? ''
+      if (trimmed) return trimmed
+      // Never leak unselected cached text when a partial quote could not be reconstructed.
+      return `（未能还原被引用的局部内容，id=${refId}）`
     }
     const cached = formatQuoteCacheEntry(entry)
     if (cached) return cached
@@ -473,6 +474,7 @@ export class WeixinBridgeService {
       else if (typeof value === 'number' && Number.isFinite(value)) id = String(value)
       if (id && !ids.includes(id)) ids.push(id)
     }
+    // (ids only; ref_msg IDs identify other messages and must not be cached as this message's ID)
     addId(msg.message_id)
     addId(msg.svr_id)
     for (const item of msg.item_list ?? []) {
@@ -491,7 +493,7 @@ export class WeixinBridgeService {
       ...(fileName ? { fileName } : {})
     }
     if (!entry.text && !entry.mediaKind) return
-    const entries: Record<string, QuoteCacheEntry> = {}
+    const entries: QuoteCache = Object.create(null) as QuoteCache
     for (const id of ids) entries[id] = entry
     this.store.mergeQuoteCacheEntries(entries)
   }
@@ -500,7 +502,7 @@ export class WeixinBridgeService {
     results: Array<{ serverMessageId?: string; text?: string }>,
     fallbackText?: string
   ): void {
-    const entries: Record<string, QuoteCacheEntry> = {}
+    const entries: QuoteCache = Object.create(null) as QuoteCache
     const now = Date.now()
     for (const result of results) {
       const id = typeof result.serverMessageId === 'string' ? result.serverMessageId.trim() : ''
@@ -514,8 +516,17 @@ export class WeixinBridgeService {
   private async sendTextCached(
     opts: Parameters<typeof sendText>[0]
   ): Promise<Awaited<ReturnType<typeof sendText>>> {
-    const results = await sendText(opts)
-    this.cacheOutboundTextResults(results, opts.text)
+    let cachedOnSent = false
+    const results = await sendText({
+      ...opts,
+      onSent: (result) => {
+        cachedOnSent = true
+        this.cacheOutboundTextResults([result], opts.text)
+        opts.onSent?.(result)
+      }
+    })
+    // If no per-chunk callback fired (defensive), still persist the complete result set.
+    if (!cachedOnSent) this.cacheOutboundTextResults(results, opts.text)
     return results
   }
 

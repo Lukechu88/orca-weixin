@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -42,11 +43,14 @@ export type QuoteCache = Record<string, QuoteCacheEntry>
 const REQ_TTL_MS = 24 * 3600_000
 
 const QUOTE_CACHE_FILE = 'quote-cache.json'
-const QUOTE_CACHE_LOCK_FILE = 'quote-cache.lock'
+const QUOTE_CACHE_CLAIMS_DIR = 'quote-cache.claims'
 const QUOTE_CACHE_MAX_ENTRIES = 2000
+const QUOTE_CACHE_MAX_TEXT_CHARS = 16_000
+const QUOTE_CACHE_MAX_TOTAL_CHARS = 2_000_000
 const QUOTE_CACHE_TTL_MS = 30 * 24 * 3600_000
-const QUOTE_CACHE_LOCK_STALE_MS = 5_000
-const QUOTE_CACHE_LOCK_TIMEOUT_MS = 1_500
+const QUOTE_CACHE_WAIT_TIMEOUT_MS = 1_000
+const QUOTE_CACHE_POLL_MS = 10
+const QUOTE_CACHE_CLAIM_GRACE_MS = 2_000
 const quoteCacheWaitBuf = new Int32Array(new SharedArrayBuffer(4))
 
 function sleepSync(ms: number): void {
@@ -58,12 +62,20 @@ function sleepSync(ms: number): void {
 function isQuoteCacheEntry(value: unknown): value is QuoteCacheEntry {
   if (!value || typeof value !== 'object') return false
   const entry = value as Partial<QuoteCacheEntry>
-  return (
-    (entry.role === 'in' || entry.role === 'out') &&
-    typeof entry.text === 'string' &&
-    typeof entry.ts === 'number' &&
-    Number.isFinite(entry.ts)
-  )
+  if (entry.role !== 'in' && entry.role !== 'out') return false
+  if (typeof entry.text !== 'string' || entry.text.length > QUOTE_CACHE_MAX_TEXT_CHARS) return false
+  if (typeof entry.ts !== 'number' || !Number.isFinite(entry.ts)) return false
+  if (
+    entry.mediaKind !== undefined &&
+    entry.mediaKind !== 'image' &&
+    entry.mediaKind !== 'file' &&
+    entry.mediaKind !== 'video' &&
+    entry.mediaKind !== 'voice'
+  ) {
+    return false
+  }
+  if (entry.fileName !== undefined && typeof entry.fileName !== 'string') return false
+  return true
 }
 
 function pruneQuoteCache(cache: QuoteCache, now: number): QuoteCache {
@@ -74,9 +86,221 @@ function pruneQuoteCache(cache: QuoteCache, now: number): QuoteCache {
     kept.push([id, entry])
   }
   kept.sort((a, b) => b[1].ts - a[1].ts)
-  const out: QuoteCache = {}
-  for (const [id, entry] of kept.slice(0, QUOTE_CACHE_MAX_ENTRIES)) out[id] = entry
+  const out: QuoteCache = Object.create(null) as QuoteCache
+  let count = 0
+  let totalChars = 0
+  for (const [id, entry] of kept) {
+    if (count >= QUOTE_CACHE_MAX_ENTRIES) break
+    if (totalChars + entry.text.length > QUOTE_CACHE_MAX_TOTAL_CHARS) break
+    out[id] = entry
+    count += 1
+    totalChars += entry.text.length
+  }
   return out
+}
+
+interface QuoteCacheClaim {
+  id: string
+  pid: number
+  choosing: boolean
+  number: number
+  ts: number
+}
+
+interface LiveQuoteCacheClaim {
+  path: string
+  claim: QuoteCacheClaim
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    // EPERM means the process exists but cannot be signalled; treat it as alive.
+    return (err as NodeJS.ErrnoException)?.code !== 'ESRCH'
+  }
+}
+
+function writeQuoteCacheClaim(claimsDir: string, claim: QuoteCacheClaim): string | null {
+  const finalPath = path.join(claimsDir, `claim-${claim.id}.json`)
+  const tmpPath = path.join(
+    claimsDir,
+    `.claim-${claim.id}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
+  )
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(claim), { encoding: 'utf-8', mode: 0o600 })
+    let renamed = false
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, finalPath)
+        renamed = true
+        break
+      } catch {
+        sleepSync(2)
+      }
+    }
+    if (!renamed) {
+      try {
+        fs.unlinkSync(tmpPath)
+      } catch {}
+      return null
+    }
+    return finalPath
+  } catch {
+    try {
+      fs.unlinkSync(tmpPath)
+    } catch {}
+    return null
+  }
+}
+
+function readLiveQuoteCacheClaims(claimsDir: string): LiveQuoteCacheClaim[] {
+  let names: string[]
+  try {
+    names = fs.readdirSync(claimsDir)
+  } catch {
+    return []
+  }
+  const live: LiveQuoteCacheClaim[] = []
+  const now = Date.now()
+  for (const name of names) {
+    if (!name.startsWith('claim-') || !name.endsWith('.json')) continue
+    const filePath = path.join(claimsDir, name)
+    let raw: string
+    let mtimeMs: number
+    try {
+      raw = fs.readFileSync(filePath, 'utf-8')
+      mtimeMs = fs.statSync(filePath).mtimeMs
+    } catch {
+      continue
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      parsed = null
+    }
+    const c = parsed && typeof parsed === 'object' ? (parsed as Partial<QuoteCacheClaim>) : null
+    const valid =
+      c !== null &&
+      typeof c.id === 'string' &&
+      c.id.length > 0 &&
+      typeof c.pid === 'number' &&
+      Number.isInteger(c.pid) &&
+      c.pid > 0 &&
+      typeof c.choosing === 'boolean' &&
+      typeof c.number === 'number' &&
+      Number.isFinite(c.number) &&
+      c.number >= 0
+    if (!valid) {
+      // A published claim is written atomically; only remove malformed leftovers after a grace period.
+      if (now - mtimeMs > QUOTE_CACHE_CLAIM_GRACE_MS) {
+        try {
+          fs.unlinkSync(filePath)
+        } catch {}
+      }
+      continue
+    }
+    if (!isProcessAlive(c.pid)) {
+      try {
+        fs.unlinkSync(filePath)
+      } catch {}
+      continue
+    }
+    live.push({ path: filePath, claim: c as QuoteCacheClaim })
+  }
+  return live
+}
+
+/**
+ * Lamport bakery mutual exclusion over per-writer claim files.
+ * A claim file belongs to exactly one process and is never overwritten or deleted by another
+ * live process; dead-process claims are recovered by PID liveness. This avoids the stale-lock
+ * deletion race of path/mtime based locks.
+ * Keep this protocol in sync with bin/orca-weixin.mjs.
+ */
+function withQuoteCacheClaim<T>(claimsDir: string, fn: () => T | null): T | null {
+  let claimPath: string | null = null
+  const id = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`
+  const base = { id, pid: process.pid, ts: Date.now() }
+  try {
+    fs.mkdirSync(claimsDir, { recursive: true, mode: 0o700 })
+    claimPath = writeQuoteCacheClaim(claimsDir, { ...base, choosing: true, number: 0 })
+    if (!claimPath) return null
+    const deadline = Date.now() + QUOTE_CACHE_WAIT_TIMEOUT_MS
+    let maxNumber = 0
+    for (const entry of readLiveQuoteCacheClaims(claimsDir)) {
+      if (entry.claim.id === id) continue
+      if (entry.claim.number > maxNumber) maxNumber = entry.claim.number
+    }
+    const myNumber = maxNumber + 1
+    if (!writeQuoteCacheClaim(claimsDir, { ...base, choosing: false, number: myNumber })) {
+      return null
+    }
+    while (true) {
+      const claims = readLiveQuoteCacheClaims(claimsDir)
+      let blocked = false
+      for (const entry of claims) {
+        if (entry.claim.id === id) continue
+        if (entry.claim.choosing) {
+          blocked = true
+          break
+        }
+        if (
+          entry.claim.number > 0 &&
+          (entry.claim.number < myNumber ||
+            (entry.claim.number === myNumber && entry.claim.id < id))
+        ) {
+          blocked = true
+          break
+        }
+      }
+      if (!blocked) break
+      if (Date.now() >= deadline) return null
+      sleepSync(QUOTE_CACHE_POLL_MS)
+    }
+    return fn()
+  } catch {
+    return null
+  } finally {
+    if (claimPath) {
+      try {
+        fs.unlinkSync(claimPath)
+      } catch {}
+    }
+  }
+}
+
+function readQuoteCacheForMerge(filePath: string): { ok: boolean; cache: QuoteCache } {
+  let rawText: string
+  try {
+    rawText = fs.readFileSync(filePath, 'utf-8')
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === 'ENOENT') return { ok: true, cache: Object.create(null) as QuoteCache }
+    // Transient read error: skip this merge rather than overwriting history with an empty cache.
+    return { ok: false, cache: Object.create(null) as QuoteCache }
+  }
+  try {
+    const parsed = JSON.parse(rawText) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('invalid quote cache shape')
+    }
+    return { ok: true, cache: parsed as QuoteCache }
+  } catch {
+    // Corrupt cache: preserve the bytes for manual recovery and continue with a fresh cache.
+    try {
+      fs.renameSync(
+        filePath,
+        `${filePath}.corrupt-${Date.now()}-${process.pid}-${crypto.randomBytes(3).toString('hex')}`
+      )
+      return { ok: true, cache: Object.create(null) as QuoteCache }
+    } catch {
+      return { ok: false, cache: Object.create(null) as QuoteCache }
+    }
+  }
 }
 
 export function resolveDefaultStateDir(): string {
@@ -139,6 +363,14 @@ export class StateStore {
   }
 
   saveAccount(account: AccountRecord): void {
+    const previous = this.getAccount()
+    if (
+      previous?.accountId &&
+      account.accountId &&
+      previous.accountId !== account.accountId
+    ) {
+      this.clearQuoteCache()
+    }
     this.writeJsonSecure('account.json', account)
   }
 
@@ -149,6 +381,20 @@ export class StateStore {
     this.deleteFile('typing-tickets.json')
     this.deleteFile('typing-active.json')
     this.deleteFile('pending-reqs.json')
+    this.clearQuoteCache()
+  }
+
+  /** Remove cached chat text, including corrupt-file backups, without touching live claim files. */
+  clearQuoteCache(): void {
+    this.deleteFile(QUOTE_CACHE_FILE)
+    try {
+      for (const name of fs.readdirSync(this.dir)) {
+        if (!name.startsWith(`${QUOTE_CACHE_FILE}.corrupt-`)) continue
+        try {
+          fs.unlinkSync(path.join(this.dir, name))
+        } catch {}
+      }
+    } catch {}
   }
 
   getConfig(): PersistedBridgeConfig {
@@ -304,6 +550,7 @@ export class StateStore {
     if (!key) return null
     const raw = this.readJson<QuoteCache>(QUOTE_CACHE_FILE, {})
     const cache = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+    if (!Object.prototype.hasOwnProperty.call(cache, key)) return null
     const entry = cache[key]
     if (!isQuoteCacheEntry(entry)) return null
     if (Date.now() - entry.ts > QUOTE_CACHE_TTL_MS) return null
@@ -317,72 +564,48 @@ export class StateStore {
   }
 
   /**
-   * Merge entries into quote-cache.json without losing concurrent updates from the CLI helper:
-   * both writers take quote-cache.lock and re-read the file inside the lock before atomic rename.
-   * Cache failures are best-effort and never break message handling.
+   * Merge entries into quote-cache.json without losing concurrent updates from the CLI helper.
+   * Writers coordinate via per-process claim files (Lamport bakery), re-read the cache inside the
+   * critical section, then write atomically with a temp file + rename. Cache failures are
+   * best-effort and never break message handling.
    */
   mergeQuoteCacheEntries(entries: QuoteCache): void {
     if (!entries || typeof entries !== 'object') return
-    const incoming = Object.entries(entries).filter(([id, entry]) => Boolean(id) && isQuoteCacheEntry(entry))
+    const incoming: Array<[string, QuoteCacheEntry]> = []
+    for (const [id, entry] of Object.entries(entries)) {
+      if (id && isQuoteCacheEntry(entry)) incoming.push([id, entry])
+    }
     if (incoming.length === 0) return
     try {
       this.ensureDirs()
     } catch {}
 
-    const lockPath = this.filePath(QUOTE_CACHE_LOCK_FILE)
-    const deadline = Date.now() + QUOTE_CACHE_LOCK_TIMEOUT_MS
-    let lockFd: number | null = null
-    try {
-      while (true) {
-        try {
-          lockFd = fs.openSync(lockPath, 'wx', 0o600)
-          break
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException)?.code
-          if (code !== 'EEXIST') return
-          try {
-            const stat = fs.statSync(lockPath)
-            if (Date.now() - stat.mtimeMs > QUOTE_CACHE_LOCK_STALE_MS) {
-              fs.unlinkSync(lockPath)
-              continue
-            }
-          } catch {}
-          if (Date.now() >= deadline) return
-          sleepSync(10)
-        }
+    const claimsDir = this.filePath(QUOTE_CACHE_CLAIMS_DIR)
+    withQuoteCacheClaim(claimsDir, () => {
+      const fp = this.filePath(QUOTE_CACHE_FILE)
+      const read = readQuoteCacheForMerge(fp)
+      if (!read.ok) return null
+      const merged: QuoteCache = Object.create(null) as QuoteCache
+      for (const [id, entry] of Object.entries(read.cache)) {
+        if (id && isQuoteCacheEntry(entry)) merged[id] = entry
       }
+      for (const [id, entry] of incoming) merged[id] = entry
+      const next = pruneQuoteCache(merged, Date.now())
+      const tmp = `${fp}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
       try {
-        const raw = this.readJson<QuoteCache>(QUOTE_CACHE_FILE, {})
-        const current = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
-        const merged: QuoteCache = { ...current }
-        for (const [id, entry] of incoming) merged[id] = entry
-        const next = pruneQuoteCache(merged, Date.now())
-        const fp = this.filePath(QUOTE_CACHE_FILE)
-        const tmp = `${fp}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+        fs.writeFileSync(tmp, JSON.stringify(next), { encoding: 'utf-8', mode: 0o600 })
+        fs.renameSync(tmp, fp)
         try {
-          fs.writeFileSync(tmp, JSON.stringify(next), { encoding: 'utf-8', mode: 0o600 })
-          fs.renameSync(tmp, fp)
-          try {
-            fs.chmodSync(fp, 0o600)
-          } catch {}
-        } catch {
-          try {
-            fs.unlinkSync(tmp)
-          } catch {}
-        }
-      } finally {
-        try {
-          if (lockFd !== null) fs.closeSync(lockFd)
+          fs.chmodSync(fp, 0o600)
         } catch {}
+        return true
+      } catch {
         try {
-          fs.unlinkSync(lockPath)
+          fs.unlinkSync(tmp)
         } catch {}
+        return null
       }
-    } catch {
-      try {
-        if (lockFd !== null) fs.closeSync(lockFd)
-      } catch {}
-    }
+    })
   }
 
   getActivity(limit = 20): ActivityEntry[] {
