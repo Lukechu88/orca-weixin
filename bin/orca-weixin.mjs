@@ -36,18 +36,7 @@ const DELIVERED_REQS_FILE = path.join(STATE_DIR, "delivered-reqs.json");
 const PENDING_REQS_FILE = path.join(STATE_DIR, "pending-reqs.json");
 const ACTIVITY_FILE = path.join(STATE_DIR, "activity.json");
 const QUOTE_CACHE_FILE = path.join(STATE_DIR, "quote-cache.json");
-const QUOTE_CACHE_CLAIMS_DIR = path.join(STATE_DIR, "quote-cache.claims");
-const QUOTE_CACHE_MAX_ENTRIES = 2000;
-const QUOTE_CACHE_MAX_TEXT_CHARS = 16_000;
-const QUOTE_CACHE_MAX_TOTAL_CHARS = 2_000_000;
-const QUOTE_CACHE_TTL_MS = 30 * 24 * 3600_000;
-const QUOTE_CACHE_WAIT_TIMEOUT_MS = 1_000;
-const QUOTE_CACHE_CLEAR_WAIT_TIMEOUT_MS = 3_000;
-const QUOTE_CACHE_POLL_MS = 10;
-const QUOTE_CACHE_CLAIM_GRACE_MS = 2_000;
-const QUOTE_CACHE_CLAIM_MAX_AGE_MS = 10 * 60_000;
-const quoteCacheWaitBuf = new Int32Array(new SharedArrayBuffer(4));
-const orphanedQuoteCacheClaims = new Set();
+const QUOTE_CACHE_PENDING_DIR = path.join(STATE_DIR, "quote-cache-pending");
 
 const UploadMediaType = { IMAGE: 1, VIDEO: 2, FILE: 3 };
 const MessageType = { BOT: 2 };
@@ -124,347 +113,24 @@ function writeJsonSecure(filePath, data) {
   } catch {}
 }
 
-function sleepSync(ms) {
-  try {
-    Atomics.wait(quoteCacheWaitBuf, 0, 0, ms);
-  } catch {}
-}
-
-function quoteCacheBindingId(account) {
-  if (!account || typeof account.accountId !== "string" || !account.accountId) return "";
-  return JSON.stringify([account.accountId, account.savedAt || ""]);
-}
-
-function isProcessAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code !== "ESRCH";
-  }
-}
-
-function removeQuoteCacheClaim(filePath) {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    try {
-      fs.unlinkSync(filePath);
-      orphanedQuoteCacheClaims.delete(filePath);
-      return true;
-    } catch (err) {
-      if (err?.code === "ENOENT") {
-        orphanedQuoteCacheClaims.delete(filePath);
-        return true;
-      }
-      sleepSync(2);
-    }
-  }
-  orphanedQuoteCacheClaims.add(filePath);
-  return false;
-}
-
-function retryOrphanedQuoteCacheClaims() {
-  for (const filePath of [...orphanedQuoteCacheClaims]) {
-    try {
-      fs.unlinkSync(filePath);
-      orphanedQuoteCacheClaims.delete(filePath);
-    } catch (err) {
-      if (err?.code === "ENOENT") orphanedQuoteCacheClaims.delete(filePath);
-    }
-  }
-}
-
-function readAccountBindingForMerge() {
-  let rawText;
-  try {
-    rawText = fs.readFileSync(ACCOUNT_FILE, "utf-8");
-  } catch (err) {
-    if (err?.code === "ENOENT") return { ok: true, bindingId: "" };
-    return { ok: false, bindingId: "" };
-  }
-  try {
-    const parsed = JSON.parse(rawText);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return { ok: false, bindingId: "" };
-    }
-    const accountId = typeof parsed.accountId === "string" ? parsed.accountId : "";
-    const savedAt = typeof parsed.savedAt === "string" ? parsed.savedAt : "";
-    return { ok: true, bindingId: quoteCacheBindingId({ accountId, savedAt }) };
-  } catch {
-    return { ok: false, bindingId: "" };
-  }
-}
-
-function isQuoteCacheEntry(value) {
-  if (!value || typeof value !== "object") return false;
-  if (value.role !== "in" && value.role !== "out") return false;
-  if (typeof value.text !== "string" || value.text.length > QUOTE_CACHE_MAX_TEXT_CHARS) return false;
-  if (typeof value.ts !== "number" || !Number.isFinite(value.ts)) return false;
-  if (
-    value.mediaKind !== undefined &&
-    value.mediaKind !== "image" &&
-    value.mediaKind !== "file" &&
-    value.mediaKind !== "video" &&
-    value.mediaKind !== "voice"
-  ) {
-    return false;
-  }
-  if (value.fileName !== undefined && typeof value.fileName !== "string") return false;
-  if (value.bindingId !== undefined && typeof value.bindingId !== "string") return false;
-  return true;
-}
-
-function pruneQuoteCache(cache, now) {
-  const kept = [];
-  for (const [id, entry] of Object.entries(cache)) {
-    if (!id || !isQuoteCacheEntry(entry)) continue;
-    if (now - entry.ts > QUOTE_CACHE_TTL_MS) continue;
-    kept.push([id, entry]);
-  }
-  kept.sort((a, b) => b[1].ts - a[1].ts);
-  const out = Object.create(null);
-  let count = 0;
-  let totalChars = 0;
-  for (const [id, entry] of kept) {
-    if (count >= QUOTE_CACHE_MAX_ENTRIES) break;
-    if (totalChars + entry.text.length > QUOTE_CACHE_MAX_TOTAL_CHARS) break;
-    out[id] = entry;
-    count += 1;
-    totalChars += entry.text.length;
-  }
-  return out;
-}
-
-function writeQuoteCacheClaim(claimsDir, claim) {
-  const finalPath = path.join(claimsDir, `claim-${claim.id}.json`);
-  const tmpPath = path.join(
-    claimsDir,
-    `.claim-${claim.id}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
-  );
-  try {
-    fs.writeFileSync(tmpPath, JSON.stringify(claim), { encoding: "utf-8", mode: 0o600 });
-    let renamed = false;
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      try {
-        fs.renameSync(tmpPath, finalPath);
-        renamed = true;
-        break;
-      } catch {
-        sleepSync(2);
-      }
-    }
-    if (!renamed) {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {}
-      return null;
-    }
-    return finalPath;
-  } catch {
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {}
-    return null;
-  }
-}
-
-function readLiveQuoteCacheClaims(claimsDir) {
-  let names;
-  try {
-    names = fs.readdirSync(claimsDir);
-  } catch (err) {
-    if (err?.code === "ENOENT") return { ok: true, claims: [] };
-    return { ok: false, claims: [] };
-  }
-  const live = [];
-  const now = Date.now();
-  for (const name of names) {
-    if (!name.startsWith("claim-") || !name.endsWith(".json")) continue;
-    const filePath = path.join(claimsDir, name);
-    let raw;
-    let mtimeMs;
-    try {
-      raw = fs.readFileSync(filePath, "utf-8");
-      mtimeMs = fs.statSync(filePath).mtimeMs;
-    } catch (err) {
-      if (err?.code === "ENOENT") continue;
-      return { ok: false, claims: [] };
-    }
-    let parsed = null;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      parsed = null;
-    }
-    const c = parsed && typeof parsed === "object" ? parsed : null;
-    const valid =
-      Boolean(c) &&
-      typeof c?.id === "string" &&
-      c.id.length > 0 &&
-      typeof c?.pid === "number" &&
-      Number.isInteger(c.pid) &&
-      c.pid > 0 &&
-      typeof c?.choosing === "boolean" &&
-      typeof c?.number === "number" &&
-      Number.isFinite(c.number) &&
-      c.number >= 0 &&
-      typeof c?.ts === "number" &&
-      Number.isFinite(c.ts);
-    if (!valid) {
-      if (now - mtimeMs > QUOTE_CACHE_CLAIM_GRACE_MS) removeQuoteCacheClaim(filePath);
-      continue;
-    }
-    if (now - c.ts > QUOTE_CACHE_CLAIM_MAX_AGE_MS) {
-      removeQuoteCacheClaim(filePath);
-      continue;
-    }
-    if (!isProcessAlive(c.pid)) {
-      removeQuoteCacheClaim(filePath);
-      continue;
-    }
-    live.push({ path: filePath, claim: c });
-  }
-  return { ok: true, claims: live };
-}
-
-// Keep this claim protocol in sync with src/state.ts (Lamport bakery over per-process
-// claim files; dead-process claims are recovered by PID liveness, never by stealing a live lock).
-function withQuoteCacheClaim(claimsDir, fn, timeoutMs = QUOTE_CACHE_WAIT_TIMEOUT_MS) {
-  let claimPath = null;
-  const id = `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString("hex")}`;
-  const base = { id, pid: process.pid, ts: Date.now() };
-  try {
-    retryOrphanedQuoteCacheClaims();
-    fs.mkdirSync(claimsDir, { recursive: true, mode: 0o700 });
-    claimPath = writeQuoteCacheClaim(claimsDir, { ...base, choosing: true, number: 0 });
-    if (!claimPath) return null;
-    const deadline = Date.now() + timeoutMs;
-    const electionScan = readLiveQuoteCacheClaims(claimsDir);
-    if (!electionScan.ok) return null;
-    let maxNumber = 0;
-    for (const entry of electionScan.claims) {
-      if (entry.claim.id === id) continue;
-      if (entry.claim.number > maxNumber) maxNumber = entry.claim.number;
-    }
-    const myNumber = maxNumber + 1;
-    if (!writeQuoteCacheClaim(claimsDir, { ...base, choosing: false, number: myNumber })) {
-      return null;
-    }
-    while (true) {
-      const scan = readLiveQuoteCacheClaims(claimsDir);
-      if (!scan.ok) return null;
-      let blocked = false;
-      for (const entry of scan.claims) {
-        if (entry.claim.id === id) continue;
-        if (entry.claim.choosing) {
-          blocked = true;
-          break;
-        }
-        if (
-          entry.claim.number > 0 &&
-          (entry.claim.number < myNumber ||
-            (entry.claim.number === myNumber && entry.claim.id < id))
-        ) {
-          blocked = true;
-          break;
-        }
-      }
-      if (!blocked) break;
-      if (Date.now() >= deadline) return null;
-      sleepSync(QUOTE_CACHE_POLL_MS);
-    }
-    return fn();
-  } catch {
-    return null;
-  } finally {
-    if (claimPath) removeQuoteCacheClaim(claimPath);
-  }
-}
-
-function readQuoteCacheForMerge(filePath) {
-  let rawText;
-  try {
-    rawText = fs.readFileSync(filePath, "utf-8");
-  } catch (err) {
-    if (err?.code === "ENOENT") return { ok: true, cache: Object.create(null) };
-    return { ok: false, cache: Object.create(null) };
-  }
-  try {
-    const parsed = JSON.parse(rawText);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error("invalid quote cache shape");
-    }
-    return { ok: true, cache: parsed };
-  } catch {
-    try {
-      fs.renameSync(
-        filePath,
-        `${filePath}.corrupt-${Date.now()}-${process.pid}-${crypto.randomBytes(3).toString("hex")}`,
-      );
-      return { ok: true, cache: Object.create(null) };
-    } catch {
-      return { ok: false, cache: Object.create(null) };
-    }
-  }
-}
-
-function mergeQuoteCacheEntries(entries, expectedBindingId) {
-  if (!entries || typeof entries !== "object") return;
-  if (!expectedBindingId) return;
-  const incoming = [];
-  for (const [id, entry] of Object.entries(entries)) {
-    if (!id || !isQuoteCacheEntry(entry)) continue;
-    if (entry.bindingId && entry.bindingId !== expectedBindingId) continue;
-    incoming.push([id, { ...entry, bindingId: expectedBindingId }]);
-  }
-  if (incoming.length === 0) return;
-  try {
-    fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-  } catch {}
-  withQuoteCacheClaim(QUOTE_CACHE_CLAIMS_DIR, () => {
-    const account = readAccountBindingForMerge();
-    if (!account.ok || account.bindingId !== expectedBindingId) return null;
-    const read = readQuoteCacheForMerge(QUOTE_CACHE_FILE);
-    if (!read.ok) return null;
-    const merged = Object.create(null);
-    for (const [id, entry] of Object.entries(read.cache)) {
-      if (!id || !isQuoteCacheEntry(entry)) continue;
-      if (entry.bindingId && entry.bindingId !== expectedBindingId) continue;
-      merged[id] = entry;
-    }
-    for (const [id, entry] of incoming) merged[id] = entry;
-    const next = pruneQuoteCache(merged, Date.now());
-    try {
-      for (const name of fs.readdirSync(STATE_DIR)) {
-        if (!name.startsWith(`${path.basename(QUOTE_CACHE_FILE)}.tmp-`)) continue;
-        try {
-          fs.unlinkSync(path.join(STATE_DIR, name));
-        } catch {}
-      }
-    } catch {}
-    const tmp = `${QUOTE_CACHE_FILE}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(next), { encoding: "utf-8", mode: 0o600 });
-      fs.renameSync(tmp, QUOTE_CACHE_FILE);
-      try {
-        fs.chmodSync(QUOTE_CACHE_FILE, 0o600);
-      } catch {}
-      return true;
-    } catch {
-      try {
-        fs.unlinkSync(tmp);
-      } catch {}
-      return null;
-    }
-  });
-}
-
-function cacheSingleQuoteEntry(id, entry, bindingId) {
+function enqueueQuoteCacheEntry(id, entry, accountId) {
   const key = typeof id === "string" ? id.trim() : String(id ?? "").trim();
-  if (!key || !bindingId) return;
-  const batch = Object.create(null);
-  batch[key] = entry;
-  mergeQuoteCacheEntries(batch, bindingId);
+  if (!key || typeof accountId !== "string" || !accountId) return;
+  try {
+    fs.mkdirSync(QUOTE_CACHE_PENDING_DIR, { recursive: true, mode: 0o700 });
+    const stamp = `${Date.now()}-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+    const tmp = path.join(QUOTE_CACHE_PENDING_DIR, `.tmp-${stamp}.json`);
+    const final = path.join(QUOTE_CACHE_PENDING_DIR, `${stamp}.json`);
+    fs.writeFileSync(tmp, JSON.stringify({ accountId, id: key, entry }), {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmp, final);
+  } catch {}
+}
+
+function cacheSingleQuoteEntry(id, entry, accountId) {
+  enqueueQuoteCacheEntry(id, entry, accountId);
 }
 
 function classifyMediaKind(filePath) {
@@ -672,7 +338,7 @@ async function cmdSend(args) {
   const baseUrl = account.baseUrl || DEFAULT_BASE_URL;
   const cdnBaseUrl = account.cdnBaseUrl || DEFAULT_CDN_BASE_URL;
   const contextToken = contextTokens[to];
-  const bindingId = quoteCacheBindingId(account);
+  const accountId = typeof account.accountId === "string" ? account.accountId : "";
 
   if (text.trim()) {
     for (const chunk of splitLongText(text.trim())) {
@@ -692,7 +358,7 @@ async function cmdSend(args) {
             text: chunk,
             ts: Date.now(),
           },
-          bindingId,
+          accountId,
         );
       }
     }
@@ -711,7 +377,7 @@ async function cmdSend(args) {
           mediaKind: classifyMediaKind(fp),
           fileName: path.basename(fp),
         },
-        bindingId,
+        accountId,
       );
     }
   }
@@ -807,7 +473,7 @@ function cmdPending() {
   );
 }
 
-function deleteQuoteCacheFilesNow() {
+function clearQuoteCacheFiles() {
   try {
     fs.unlinkSync(QUOTE_CACHE_FILE);
   } catch {}
@@ -820,18 +486,9 @@ function deleteQuoteCacheFilesNow() {
       } catch {}
     }
   } catch {}
-}
-
-function clearQuoteCacheFiles() {
-  const claimed = withQuoteCacheClaim(
-    QUOTE_CACHE_CLAIMS_DIR,
-    () => {
-      deleteQuoteCacheFilesNow();
-      return true;
-    },
-    QUOTE_CACHE_CLEAR_WAIT_TIMEOUT_MS,
-  );
-  if (claimed === null) deleteQuoteCacheFilesNow();
+  try {
+    fs.rmSync(QUOTE_CACHE_PENDING_DIR, { recursive: true, force: true });
+  } catch {}
 }
 
 function cmdLogout() {

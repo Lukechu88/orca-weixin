@@ -45,7 +45,6 @@ import {
 } from './routing'
 import {
   StateStore,
-  quoteCacheBindingId,
   type AccountRecord,
   type PendingReqEntry,
   type PendingReqMeta,
@@ -469,8 +468,8 @@ export class WeixinBridgeService {
     downloaded: DownloadedMedia[],
     account: AccountRecord
   ): void {
-    const bindingId = quoteCacheBindingId(account)
-    if (!bindingId) return
+    const accountId = typeof account.accountId === 'string' ? account.accountId : ''
+    if (!accountId) return
     const ids: string[] = []
     const addId = (value: unknown) => {
       let id = ''
@@ -493,50 +492,49 @@ export class WeixinBridgeService {
       role: 'in',
       text,
       ts: Date.now(),
-      bindingId,
       ...(mediaKind ? { mediaKind } : {}),
       ...(fileName ? { fileName } : {})
     }
     if (!entry.text && !entry.mediaKind) return
     const entries: QuoteCache = Object.create(null) as QuoteCache
     for (const id of ids) entries[id] = entry
-    this.store.mergeQuoteCacheEntries(entries, { bindingId })
+    this.store.mergeQuoteCacheEntries(entries, { accountId })
   }
 
   private cacheOutboundTextResults(
     results: Array<{ serverMessageId?: string; text?: string }>,
     fallbackText: string | undefined,
-    bindingId: string
+    accountId: string
   ): void {
-    if (!bindingId) return
+    if (!accountId) return
     const entries: QuoteCache = Object.create(null) as QuoteCache
     const now = Date.now()
     for (const result of results) {
       const id = typeof result.serverMessageId === 'string' ? result.serverMessageId.trim() : ''
       if (!id) continue
       const text = typeof result.text === 'string' ? result.text : (fallbackText ?? '')
-      entries[id] = { role: 'out', text, ts: now, bindingId }
+      entries[id] = { role: 'out', text, ts: now }
     }
-    if (Object.keys(entries).length > 0) this.store.mergeQuoteCacheEntries(entries, { bindingId })
+    if (Object.keys(entries).length > 0) this.store.mergeQuoteCacheEntries(entries, { accountId })
   }
 
   private async sendTextCached(
     opts: Parameters<typeof sendText>[0]
   ): Promise<Awaited<ReturnType<typeof sendText>>> {
-    // Capture the binding before sending so a logout/account switch during the network round-trip
-    // rejects this stale write inside the cache critical section.
-    const bindingId = quoteCacheBindingId(this.store.getAccount())
+    // Capture the account before sending so a logout/account switch during the round-trip
+    // is rejected by the plugin-side cache write check.
+    const accountId = this.store.getAccount()?.accountId || ''
     let cachedOnSent = false
     const results = await sendText({
       ...opts,
       onSent: (result) => {
         cachedOnSent = true
-        this.cacheOutboundTextResults([result], opts.text, bindingId)
+        this.cacheOutboundTextResults([result], opts.text, accountId)
         opts.onSent?.(result)
       }
     })
     // If no per-chunk callback fired (defensive), still persist the complete result set.
-    if (!cachedOnSent) this.cacheOutboundTextResults(results, opts.text, bindingId)
+    if (!cachedOnSent) this.cacheOutboundTextResults(results, opts.text, accountId)
     return results
   }
 

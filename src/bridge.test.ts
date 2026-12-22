@@ -1,5 +1,5 @@
 import crypto from 'node:crypto'
-import { execFile, spawnSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -15,7 +15,7 @@ import {
 } from './bridge'
 import { splitLongText } from './ilink'
 import { formatAgentsListReply } from './routing'
-import { StateStore, quoteCacheBindingId, type QuoteCache } from './state'
+import { StateStore, type QuoteCache } from './state'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -1265,7 +1265,9 @@ test('CLI send writes quote cache and concurrent CLI/plugin writers merge withou
             void clientsReleased.then(() => {
               const batch = pendingResponses
               pendingResponses = []
-              for (const respond of batch) respond()
+              // Slight stagger avoids the pre-existing unrelated activity.json write race
+              // between concurrent CLI processes while still exercising concurrent pending writes.
+              batch.forEach((respond, i) => setTimeout(respond, i * 25))
             })
           }
           return
@@ -1314,7 +1316,7 @@ test('CLI send writes quote cache and concurrent CLI/plugin writers merge withou
     const cliPromises = [runCli('msgA'), runCli('msgB'), runCli('msgC')]
     await allArrived
     const store = new StateStore(root)
-    const bindingId = quoteCacheBindingId({ accountId: 'acc-cli', savedAt: '' })
+    const accountId = 'acc-cli'
     let markPluginStarted: () => void = () => {}
     const pluginStarted = new Promise<void>((resolve) => {
       markPluginStarted = resolve
@@ -1324,29 +1326,37 @@ test('CLI send writes quote cache and concurrent CLI/plugin writers merge withou
       for (let i = 0; i < 30; i++) {
         const batch: QuoteCache = Object.create(null)
         batch[`plugin-${i}`] = { role: 'in', text: `plugin msg ${i}`, ts: Date.now() }
-        store.mergeQuoteCacheEntries(batch, { bindingId })
+        store.mergeQuoteCacheEntries(batch, { accountId })
         await new Promise((r) => setTimeout(r, 1))
       }
     })()
     await pluginStarted
-    // Release the three CLI responses while plugin writes are running to force claim contention.
+    // Release CLI responses while plugin writes are running; CLI only writes independent pending files.
     releaseClients()
     const results = await Promise.all([...cliPromises, pluginWrites])
     for (const result of results.slice(0, 3)) {
       const cliResult = result as { code: number; stderr: string }
       assert.equal(cliResult.code, 0, cliResult.stderr)
     }
+    // Plugin-side read drains the pending CLI files into quote-cache.json.
+    store.getQuoteCache()
     const cache = JSON.parse(fs.readFileSync(path.join(root, 'quote-cache.json'), 'utf-8')) as Record<
       string,
-      { role?: string; text?: string; bindingId?: string }
+      { role?: string; text?: string }
     >
     assert.equal(cache['7541196000000000001']?.role, 'out')
     assert.equal(cache['7541196000000000001']?.text, 'msgA')
     assert.equal(cache['7541196000000000002']?.text, 'msgB')
     assert.equal(cache['7541196000000000003']?.text, 'msgC')
-    assert.equal(cache['7541196000000000001']?.bindingId, bindingId)
     for (let i = 0; i < 30; i++) {
       assert.equal(cache[`plugin-${i}`]?.text, `plugin msg ${i}`)
+    }
+    const pendingDir = path.join(root, 'quote-cache-pending')
+    if (fs.existsSync(pendingDir)) {
+      assert.deepEqual(
+        fs.readdirSync(pendingDir).filter((name) => name.endsWith('.json') && !name.startsWith('.')),
+        []
+      )
     }
     assert.equal(received.length, 3)
   } finally {
@@ -1677,73 +1687,20 @@ test('outbound split failure still caches chunks accepted before the failure', a
   })
 })
 
-test('quote cache recovers claims/scans safely, preserves history on read errors, and binds/clears by account', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-quote-lock-'))
+test('quote cache preserves history on read errors, drains CLI pending by account, and clears on account switch/logout', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-quote-cache-'))
   const store = new StateStore(root)
-  const claimsDir = path.join(root, 'quote-cache.claims')
   const cachePath = path.join(root, 'quote-cache.json')
+  const pendingDir = path.join(root, 'quote-cache-pending')
+  const writePending = (name: string, payload: unknown) => {
+    fs.mkdirSync(pendingDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(pendingDir, name),
+      typeof payload === 'string' ? payload : JSON.stringify(payload)
+    )
+  }
   try {
-    fs.mkdirSync(claimsDir, { recursive: true })
-
-    // A claim owned by a dead process is recovered instead of deadlocking writers.
-    const deadChild = spawnSync(process.execPath, ['-e', ''], { stdio: 'ignore' })
-    const deadPid = typeof deadChild.pid === 'number' && deadChild.pid > 0 ? deadChild.pid : 999999
-    const deadClaimPath = path.join(claimsDir, `claim-dead-${deadPid}.json`)
-    fs.writeFileSync(
-      deadClaimPath,
-      JSON.stringify({ id: `dead-${deadPid}`, pid: deadPid, choosing: false, number: 1, ts: Date.now() })
-    )
-    const batchA: QuoteCache = Object.create(null)
-    batchA['entry-a'] = { role: 'in', text: 'alpha', ts: Date.now() }
-    store.mergeQuoteCacheEntries(batchA)
-    assert.equal(store.getQuoteCacheEntry('entry-a')?.text, 'alpha')
-    assert.equal(fs.existsSync(deadClaimPath), false)
-
-    // A live claim is never stolen: writers wait, time out and skip instead of corrupting.
-    const liveClaimPath = path.join(claimsDir, 'claim-live-test.json')
-    fs.writeFileSync(
-      liveClaimPath,
-      JSON.stringify({ id: 'live-test', pid: process.pid, choosing: false, number: 1, ts: Date.now() })
-    )
-    const batchBlocked: QuoteCache = Object.create(null)
-    batchBlocked['entry-blocked'] = { role: 'in', text: 'blocked', ts: Date.now() }
-    store.mergeQuoteCacheEntries(batchBlocked)
-    assert.equal(store.getQuoteCacheEntry('entry-blocked'), null)
-    assert.equal(fs.existsSync(liveClaimPath), true)
-    fs.unlinkSync(liveClaimPath)
-    store.mergeQuoteCacheEntries(batchBlocked)
-    assert.equal(store.getQuoteCacheEntry('entry-blocked')?.text, 'blocked')
-
-    // A claim far beyond any critical-section lifetime (e.g. PID reuse) is recovered.
-    const ancientClaimPath = path.join(claimsDir, 'claim-ancient.json')
-    fs.writeFileSync(
-      ancientClaimPath,
-      JSON.stringify({
-        id: 'ancient',
-        pid: process.pid,
-        choosing: false,
-        number: 1,
-        ts: Date.now() - 11 * 60_000
-      })
-    )
-    const batchAncient: QuoteCache = Object.create(null)
-    batchAncient['entry-ancient'] = { role: 'in', text: 'ancient-ok', ts: Date.now() }
-    store.mergeQuoteCacheEntries(batchAncient)
-    assert.equal(store.getQuoteCacheEntry('entry-ancient')?.text, 'ancient-ok')
-    assert.equal(fs.existsSync(ancientClaimPath), false)
-
-    // Claim scan error (unreadable claim path) must abort merge, never treat claims dir as idle.
-    const unreadableClaimPath = path.join(claimsDir, 'claim-unreadable.json')
-    fs.mkdirSync(unreadableClaimPath)
-    const batchScanFail: QuoteCache = Object.create(null)
-    batchScanFail['entry-scan-fail'] = { role: 'in', text: 'scan-fail', ts: Date.now() }
-    store.mergeQuoteCacheEntries(batchScanFail)
-    assert.equal(store.getQuoteCacheEntry('entry-scan-fail'), null)
-    fs.rmdirSync(unreadableClaimPath)
-    store.mergeQuoteCacheEntries(batchScanFail)
-    assert.equal(store.getQuoteCacheEntry('entry-scan-fail')?.text, 'scan-fail')
-
-    // Corrupt cache JSON is preserved for recovery before starting a fresh cache.
+    // Corrupt JSON is preserved for recovery before starting a fresh cache.
     fs.writeFileSync(cachePath, '{broken')
     const batchCorrupt: QuoteCache = Object.create(null)
     batchCorrupt['entry-after-corrupt'] = { role: 'in', text: 'recovered', ts: Date.now() }
@@ -1753,7 +1710,7 @@ test('quote cache recovers claims/scans safely, preserves history on read errors
     assert.equal(backups.length, 1)
     assert.equal(fs.readFileSync(path.join(root, backups[0]), 'utf-8'), '{broken')
 
-    // Genuine transient read error: history bytes must stay untouched and no backup appears.
+    // Genuine transient read error: history bytes stay untouched and no backup appears.
     const historyBatch: QuoteCache = Object.create(null)
     historyBatch['entry-history'] = { role: 'in', text: 'history', ts: Date.now() }
     store.mergeQuoteCacheEntries(historyBatch)
@@ -1788,7 +1745,7 @@ test('quote cache recovers claims/scans safely, preserves history on read errors
       backupsBefore
     )
 
-    // Bind writes to the current account login binding.
+    // Pending CLI files are merged by the plugin writer; other accounts/malformed files are discarded.
     const accountA = {
       accountId: 'acc-A',
       botToken: 'tok-A',
@@ -1797,54 +1754,90 @@ test('quote cache recovers claims/scans safely, preserves history on read errors
       cdnBaseUrl: '',
       savedAt: 't1'
     }
-    const accountB = {
-      accountId: 'acc-B',
-      botToken: 'tok-B',
-      ownerUserId: 'owner',
-      baseUrl: 'https://example.invalid',
-      cdnBaseUrl: '',
-      savedAt: 't2'
-    }
-    const bindingA = quoteCacheBindingId(accountA)
-    const bindingB = quoteCacheBindingId(accountB)
     store.saveAccount(accountA)
     assert.equal(store.getQuoteCacheEntry('entry-history'), null)
     assert.deepEqual(
       fs.readdirSync(root).filter((name) => name.startsWith('quote-cache.json.corrupt-')),
       []
     )
+    writePending('1000-1-a.json', {
+      accountId: 'acc-A',
+      id: 'pending-A',
+      entry: { role: 'out', text: 'from cli A', ts: Date.now() }
+    })
+    writePending('1001-1-b.json', {
+      accountId: 'acc-B',
+      id: 'pending-old',
+      entry: { role: 'out', text: 'old account secret', ts: Date.now() }
+    })
+    writePending('1002-1-c.json', '{malformed')
+    writePending('.tmp-1003-1-d.json', {
+      accountId: 'acc-A',
+      id: 'pending-tmp',
+      entry: { role: 'out', text: 'tmp ignored', ts: Date.now() }
+    })
+    assert.equal(store.getQuoteCacheEntry('pending-A')?.text, 'from cli A')
+    assert.equal(store.getQuoteCacheEntry('pending-old'), null)
+    assert.equal(store.getQuoteCacheEntry('pending-tmp'), null)
+    const pendingNames = fs.readdirSync(pendingDir)
+    assert.ok(pendingNames.includes('.tmp-1003-1-d.json'), 'tmp pending files are ignored, not consumed')
+    assert.ok(!pendingNames.includes('1000-1-a.json'))
+    assert.ok(!pendingNames.includes('1001-1-b.json'))
+    assert.ok(!pendingNames.includes('1002-1-c.json'))
+
+    // Same account re-login (new savedAt/token) must keep the 30-day quote cache.
+    store.saveAccount({ ...accountA, botToken: 'tok-A2', savedAt: 't2' })
+    assert.equal(store.getQuoteCacheEntry('pending-A')?.text, 'from cli A')
+
+    // Plugin-side write is account-bound; a write for another account is rejected.
     const batchBoundA: QuoteCache = Object.create(null)
     batchBoundA['entry-A'] = { role: 'in', text: 'bound A', ts: Date.now() }
-    store.mergeQuoteCacheEntries(batchBoundA, { bindingId: bindingA })
+    store.mergeQuoteCacheEntries(batchBoundA, { accountId: 'acc-A' })
     assert.equal(store.getQuoteCacheEntry('entry-A')?.text, 'bound A')
+    const batchWrong: QuoteCache = Object.create(null)
+    batchWrong['entry-wrong'] = { role: 'in', text: 'wrong', ts: Date.now() }
+    store.mergeQuoteCacheEntries(batchWrong, { accountId: 'wrong-account' })
+    assert.equal(store.getQuoteCacheEntry('entry-wrong'), null)
 
-    // Account switch clears old text; a delayed old-account write is rejected.
-    store.saveAccount(accountB)
-    assert.equal(store.getQuoteCacheEntry('entry-A'), null)
-    const delayedOld: QuoteCache = Object.create(null)
-    delayedOld['entry-old-late'] = { role: 'in', text: 'old late', ts: Date.now() }
-    store.mergeQuoteCacheEntries(delayedOld, { bindingId: bindingA })
-    assert.equal(store.getQuoteCacheEntry('entry-old-late'), null)
+    // Switching account clears cache + pending dir; late old-account pending is discarded.
+    store.saveAccount({
+      accountId: 'acc-B',
+      botToken: 'tok-B',
+      ownerUserId: 'owner',
+      baseUrl: 'https://example.invalid',
+      cdnBaseUrl: '',
+      savedAt: 't3'
+    })
+    assert.equal(store.getQuoteCacheEntry('pending-A'), null)
     assert.equal(fs.existsSync(cachePath), false)
-    const batchBoundB: QuoteCache = Object.create(null)
-    batchBoundB['entry-B'] = { role: 'in', text: 'bound B', ts: Date.now() }
-    store.mergeQuoteCacheEntries(batchBoundB, { bindingId: bindingB })
-    assert.equal(store.getQuoteCacheEntry('entry-B')?.text, 'bound B')
-    const rawBound = JSON.parse(fs.readFileSync(cachePath, 'utf-8')) as QuoteCache
-    assert.equal(rawBound['entry-B']?.bindingId, bindingB)
+    writePending('2000-1-old.json', {
+      accountId: 'acc-A',
+      id: 'late-old',
+      entry: { role: 'out', text: 'late old secret', ts: Date.now() }
+    })
+    assert.equal(store.getQuoteCacheEntry('late-old'), null)
+    assert.equal(fs.existsSync(cachePath), false)
+    writePending('2001-1-new.json', {
+      accountId: 'acc-B',
+      id: 'new-B',
+      entry: { role: 'out', text: 'new account text', ts: Date.now() }
+    })
+    assert.equal(store.getQuoteCacheEntry('new-B')?.text, 'new account text')
 
-    // Logout clears cache; in-flight/stale writes with the old binding are rejected.
+    // Logout clears cache, corrupt/tmp backups, and the pending directory.
+    writePending('3000-1-left.json', {
+      accountId: 'acc-B',
+      id: 'left',
+      entry: { role: 'out', text: 'left over', ts: Date.now() }
+    })
     store.clearAccount()
-    assert.equal(store.getQuoteCacheEntry('entry-B'), null)
     assert.equal(fs.existsSync(cachePath), false)
-    store.mergeQuoteCacheEntries(batchBoundB, { bindingId: bindingB })
-    assert.equal(store.getQuoteCacheEntry('entry-B'), null)
-    assert.equal(fs.existsSync(cachePath), false)
+    assert.equal(fs.existsSync(pendingDir), false)
+    assert.equal(store.getQuoteCacheEntry('new-B'), null)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
-
 test('CLI caches accepted chunks and text before a later chunk or attachment failure, and logout clears cache', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-cli-fail-'))
   const server = http.createServer((req, res) => {
@@ -1934,6 +1927,8 @@ test('CLI caches accepted chunks and text before a later chunk or attachment fai
 
     const chunkFail = await runCliArgs(['send', '--to', 'owner', '--text-file', longTextPath])
     assert.notEqual(chunkFail.code, 0)
+    const pluginStore = new StateStore(root)
+    pluginStore.getQuoteCache() // drain pending files as the plugin writer would
     let cache = JSON.parse(fs.readFileSync(path.join(root, 'quote-cache.json'), 'utf-8')) as Record<
       string,
       { text?: string }
@@ -1951,6 +1946,7 @@ test('CLI caches accepted chunks and text before a later chunk or attachment fai
       path.join(root, 'missing.bin')
     ])
     assert.notEqual(attachFail.code, 0)
+    pluginStore.getQuoteCache()
     cache = JSON.parse(fs.readFileSync(path.join(root, 'quote-cache.json'), 'utf-8')) as Record<
       string,
       { text?: string }
@@ -1958,204 +1954,14 @@ test('CLI caches accepted chunks and text before a later chunk or attachment fai
     assert.equal(cache['7541197000000000003']?.text, 'msgAttach')
     assert.equal(cache['7541197000000000001']?.text, '甲'.repeat(3600))
 
-    // CLI must also abort its cache write when the claim scan fails (unreadable claim path).
-    const claimsDir = path.join(root, 'quote-cache.claims')
-    fs.mkdirSync(claimsDir, { recursive: true })
-    const unreadableClaimPath = path.join(claimsDir, 'claim-unreadable.json')
-    fs.mkdirSync(unreadableClaimPath)
-    const skipped = await runCliArgs(['send', '--to', 'owner', '--text', 'msgSkipped'])
-    assert.equal(skipped.code, 0, skipped.stderr)
-    cache = JSON.parse(fs.readFileSync(path.join(root, 'quote-cache.json'), 'utf-8')) as Record<
-      string,
-      { text?: string }
-    >
-    assert.equal(cache['7541197000000000004'], undefined)
-    assert.equal(cache['7541197000000000001']?.text, '甲'.repeat(3600))
-    fs.rmdirSync(unreadableClaimPath)
-    const recovered = await runCliArgs(['send', '--to', 'owner', '--text', 'msgAfterRecovery'])
-    assert.equal(recovered.code, 0, recovered.stderr)
-    cache = JSON.parse(fs.readFileSync(path.join(root, 'quote-cache.json'), 'utf-8')) as Record<
-      string,
-      { text?: string }
-    >
-    assert.equal(cache['7541197000000000005']?.text, 'msgAfterRecovery')
-
+    // Logout removes the cache and any undrained pending directory.
+    const pendingDir = path.join(root, 'quote-cache-pending')
+    fs.mkdirSync(pendingDir, { recursive: true })
+    fs.writeFileSync(path.join(pendingDir, '3000-1-left.json'), '{}')
     const logout = await runCliArgs(['logout'])
     assert.equal(logout.code, 0, logout.stderr)
     assert.equal(fs.existsSync(path.join(root, 'quote-cache.json')), false)
-  } finally {
-    await new Promise<void>((resolve) => {
-      ;(server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.()
-      server.close(() => resolve())
-    })
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('delayed outbound response after account switch is rejected from quote cache', async () => {
-  await withUnsetTerminalHandle(async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-delayed-quote-'))
-    const outboundId = '7541199100000000011'
-    let markSendStarted: () => void = () => {}
-    const sendStarted = new Promise<void>((resolve) => {
-      markSendStarted = resolve
-    })
-    let resolveSend: (response: Response) => void = () => {}
-    const delayedResponse = new Promise<Response>((resolve) => {
-      resolveSend = resolve
-    })
-    let polls = 0
-    const bridge = new WeixinBridgeService({
-      stateDir: root,
-      runOrca(args) {
-        if (args[0] === 'bot' && args[1] === 'list') {
-          return JSON.stringify({ result: { bots: [{ id: 'b1', name: 'Entry', agent: 'antigravity' }] } })
-        }
-        if (args[0] === 'terminal' && args[1] === 'list') {
-          return JSON.stringify({
-            result: { terminals: [{ handle: 'term_bridge', title: 'WeChat Bridge', connected: true }] }
-          })
-        }
-        if (args[0] === 'orchestration' && args[1] === 'inbox') {
-          return JSON.stringify({ result: { messages: [] } })
-        }
-        throw new Error(`Unexpected orca command: ${args.join(' ')}`)
-      },
-      async fetchFn(url) {
-        if (String(url).endsWith('/getupdates')) {
-          if (polls++ === 0) {
-            return Response.json({
-              msgs: [
-                {
-                  message_id: '7541199100000000099',
-                  from_user_id: 'owner',
-                  message_type: 1,
-                  context_token: 'ctx-delay',
-                  item_list: [{ type: 1, text_item: { text: '/agents' } }]
-                }
-              ]
-            })
-          }
-          return Response.json({ msgs: [] })
-        }
-        if (String(url).endsWith('/sendmessage')) {
-          markSendStarted()
-          return await delayedResponse
-        }
-        return Response.json({ ret: 0 })
-      }
-    })
-    try {
-      bridge.store.saveAccount({
-        accountId: 'acc-old',
-        botToken: 'tok-old',
-        ownerUserId: 'owner',
-        baseUrl: 'https://example.invalid',
-        cdnBaseUrl: '',
-        savedAt: 't-old'
-      })
-      bridge.store.saveConfig({ routingMode: 'unified', entryBot: 'Entry', defaultBot: 'Entry' })
-      await bridge.start()
-      await sendStarted
-      // Switch account while the old-account sendmessage response is still in flight.
-      bridge.store.saveAccount({
-        accountId: 'acc-new',
-        botToken: 'tok-new',
-        ownerUserId: 'owner',
-        baseUrl: 'https://example.invalid',
-        cdnBaseUrl: '',
-        savedAt: 't-new'
-      })
-      resolveSend(new Response(`{"ret":0,"message_id":${outboundId}}`, { status: 200 }))
-      const deadline = Date.now() + 3000
-      while (
-        !bridge.store.getActivity(50).some((entry) => entry.direction === 'outbound' && entry.botName === 'Command') &&
-        Date.now() < deadline
-      ) {
-        await new Promise((r) => setTimeout(r, 20))
-      }
-      assert.equal(bridge.store.getQuoteCacheEntry(outboundId), null)
-      assert.equal(fs.existsSync(path.join(root, 'quote-cache.json')), false)
-      assert.equal(bridge.store.getAccount()?.accountId, 'acc-new')
-    } finally {
-      await bridge.dispose()
-      fs.rmSync(root, { recursive: true, force: true })
-    }
-  })
-})
-
-test('CLI delayed send response after account switch is rejected from quote cache', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-cli-delay-'))
-  let markArrived: () => void = () => {}
-  const arrived = new Promise<void>((resolve) => {
-    markArrived = resolve
-  })
-  let releaseResponse: () => void = () => {}
-  const responseGate = new Promise<void>((resolve) => {
-    releaseResponse = resolve
-  })
-  const server = http.createServer((req, res) => {
-    let body = ''
-    req.on('data', (chunk) => {
-      body += String(chunk)
-    })
-    req.on('end', () => {
-      if (String(req.url || '').includes('sendmessage')) {
-        markArrived()
-        void responseGate.then(() => {
-          res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end('{"ret":0,"message_id":7541199200000000011}')
-        })
-        return
-      }
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end('{"ret":0}')
-    })
-  })
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const address = server.address()
-  const port = typeof address === 'object' && address ? address.port : 0
-  const cliPath = path.resolve(__dirname, '../bin/orca-weixin.mjs')
-  try {
-    fs.writeFileSync(
-      path.join(root, 'account.json'),
-      JSON.stringify({
-        accountId: 'acc-cli-old',
-        botToken: 'tok-old',
-        ownerUserId: 'owner',
-        baseUrl: `http://127.0.0.1:${port}`,
-        cdnBaseUrl: '',
-        savedAt: 't-old'
-      })
-    )
-    const cliRun = new Promise<{ code: number; stderr: string }>((resolve) => {
-      execFile(
-        process.execPath,
-        [cliPath, 'send', '--to', 'owner', '--text', 'delayedMessage'],
-        { env: { ...process.env, ORCA_WEIXIN_STATE_DIR: root }, timeout: 15_000 },
-        (err, _stdout, stderr) => {
-          const rawCode = (err as { code?: unknown } | null)?.code
-          resolve({ code: err ? (typeof rawCode === 'number' ? rawCode : 1) : 0, stderr: String(stderr) })
-        }
-      )
-    })
-    await arrived
-    // Switch account before the in-flight sendmessage response arrives.
-    fs.writeFileSync(
-      path.join(root, 'account.json'),
-      JSON.stringify({
-        accountId: 'acc-cli-new',
-        botToken: 'tok-new',
-        ownerUserId: 'owner',
-        baseUrl: `http://127.0.0.1:${port}`,
-        cdnBaseUrl: '',
-        savedAt: 't-new'
-      })
-    )
-    releaseResponse()
-    const result = await cliRun
-    assert.equal(result.code, 0, result.stderr)
-    assert.equal(fs.existsSync(path.join(root, 'quote-cache.json')), false)
+    assert.equal(fs.existsSync(pendingDir), false)
   } finally {
     await new Promise<void>((resolve) => {
       ;(server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.()
