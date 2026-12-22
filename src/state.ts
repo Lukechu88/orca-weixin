@@ -164,6 +164,48 @@ export class StateStore {
     this.removePendingReq(reqId)
   }
 
+  /** Per-reply delivery record (keyed by reply message id) so every reply to a request is relayed once. */
+  getDeliveredReplies(): Record<string, number> {
+    return this.readJson<Record<string, number>>('delivered-replies.json', {})
+  }
+
+  markDeliveredReply(replyId: string): void {
+    if (!replyId) return
+    const delivered = this.getDeliveredReplies()
+    delivered[replyId] = Date.now()
+    const cutoff = Date.now() - REQ_TTL_MS
+    for (const k of Object.keys(delivered)) {
+      if (delivered[k] < cutoff) delete delivered[k]
+    }
+    this.writeJsonSecure('delivered-replies.json', delivered)
+  }
+
+  /** Request metadata kept after the first reply so later replies can still be routed. */
+  getRelayReqs(): Record<string, PendingReqMeta> {
+    const raw = this.readJson<Record<string, PendingReqMeta>>('relay-reqs.json', {})
+    if (!raw || typeof raw !== 'object') return {}
+    const cutoff = Date.now() - REQ_TTL_MS
+    const active: Record<string, PendingReqMeta> = {}
+    for (const [reqId, meta] of Object.entries(raw)) {
+      if (!reqId || !meta || typeof meta !== 'object') continue
+      if (typeof meta.createdAt === 'number' && meta.createdAt < cutoff) continue
+      active[reqId] = {
+        botName: String(meta.botName || ''),
+        explicit: Boolean(meta.explicit),
+        fromUserId: String(meta.fromUserId || ''),
+        createdAt: typeof meta.createdAt === 'number' ? meta.createdAt : Date.now()
+      }
+    }
+    return active
+  }
+
+  setRelayReq(reqId: string, meta: PendingReqMeta): void {
+    if (!reqId) return
+    const relay = this.getRelayReqs()
+    relay[reqId] = meta
+    this.writeJsonSecure('relay-reqs.json', relay)
+  }
+
   getPendingReqs(): Record<string, PendingReqMeta> {
     const raw = this.readJson<Record<string, PendingReqMeta>>('pending-reqs.json', {})
     if (!raw || typeof raw !== 'object') return {}

@@ -1744,15 +1744,15 @@ export class WeixinBridgeService {
         if (payloadObj?.botRequest || (msgId && msgId === reqId)) continue
 
         // Only relay answers to a question this bridge asked; inbox spans every mailbox.
-        const reqMeta = reqId ? this.pendingReqs.get(reqId) : null
+        const reqMeta = reqId
+          ? this.pendingReqs.get(reqId) ?? this.store.getRelayReqs()[reqId] ?? null
+          : null
         const answerLike = Boolean(payloadObj?.botAnswer) || String(m.type || '') === 'status'
         if (!reqMeta || !answerLike) continue
 
-        const delivered = this.store.getDeliveredReqs()
-        if (reqId && delivered[reqId]) {
-          this.untrackPendingReq(reqId)
-          continue
-        }
+        // Track delivery per reply message id, not per request: a request can get several replies.
+        const replyKey = msgId || `${reqId}:${bodyText}`
+        if (this.store.getDeliveredReplies()[replyKey]) continue
 
         const latestAccount = this.store.getAccount()
         const toUserId = reqMeta?.fromUserId || latestAccount?.ownerUserId || account.ownerUserId
@@ -1775,7 +1775,9 @@ export class WeixinBridgeService {
           fetchFn: this.fetchFn
         })
         await this.stopTypingNow(baseUrl, token, toUserId)
+        this.store.markDeliveredReply(replyKey)
         if (reqId) {
+          if (reqMeta) this.store.setRelayReq(reqId, reqMeta)
           this.store.markDeliveredReq(reqId)
           this.pendingReqs.delete(reqId)
         }

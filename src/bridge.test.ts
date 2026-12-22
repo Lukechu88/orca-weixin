@@ -395,6 +395,20 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
               })
             })
           }
+          // Follow-up reply to the same request on a later poll (must also be relayed once)
+          if (inboxPolls >= 3) {
+            messages.push({
+              id: 'msg_followup_answer',
+              type: 'status',
+              thread_id: 'msg_req_unified_1',
+              from_handle: 'orca_session_id:s1',
+              body: '这是第二条跟进回复。',
+              payload: JSON.stringify({
+                requestId: 'msg_req_unified_1',
+                botAnswer: { from: 'Entry', answers: 'your question' }
+              })
+            })
+          }
           return JSON.stringify({ result: { messages } })
         }
         throw new Error(`Unexpected orca command: ${args.join(' ')}`)
@@ -445,8 +459,8 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
       })
 
       await bridge.start()
-      const deadline = Date.now() + 4500
-      while (sentWeixin.length === 0 && Date.now() < deadline) {
+      const deadline = Date.now() + 6000
+      while (sentWeixin.length < 2 && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 50))
       }
 
@@ -466,9 +480,17 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
           to: 'owner',
           contextToken: 'ctx-1',
           text: '你好，已通过 orchestration reply 回复！'
+        },
+        {
+          to: 'owner',
+          contextToken: 'ctx-1',
+          text: '这是第二条跟进回复。'
         }
       ])
       assert.ok(bridge.store.getDeliveredReqs()['msg_req_unified_1'], 'request should be marked delivered')
+      assert.ok(bridge.store.getDeliveredReplies()['msg_real_answer'], 'first reply should be marked delivered')
+      assert.ok(bridge.store.getDeliveredReplies()['msg_followup_answer'], 'second reply should be marked delivered')
+      assert.ok(bridge.store.getRelayReqs()['msg_req_unified_1'], 'request metadata should be preserved for later replies')
     } finally {
       await bridge.dispose()
       fs.rmSync(root, { recursive: true, force: true })
