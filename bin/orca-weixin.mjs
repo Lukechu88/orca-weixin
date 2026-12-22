@@ -35,6 +35,13 @@ const TYPING_TICKETS_FILE = path.join(STATE_DIR, "typing-tickets.json");
 const DELIVERED_REQS_FILE = path.join(STATE_DIR, "delivered-reqs.json");
 const PENDING_REQS_FILE = path.join(STATE_DIR, "pending-reqs.json");
 const ACTIVITY_FILE = path.join(STATE_DIR, "activity.json");
+const QUOTE_CACHE_FILE = path.join(STATE_DIR, "quote-cache.json");
+const QUOTE_CACHE_LOCK_FILE = path.join(STATE_DIR, "quote-cache.lock");
+const QUOTE_CACHE_MAX_ENTRIES = 2000;
+const QUOTE_CACHE_TTL_MS = 30 * 24 * 3600_000;
+const QUOTE_CACHE_LOCK_STALE_MS = 5_000;
+const QUOTE_CACHE_LOCK_TIMEOUT_MS = 1_500;
+const quoteCacheWaitBuf = new Int32Array(new SharedArrayBuffer(4));
 
 const UploadMediaType = { IMAGE: 1, VIDEO: 2, FILE: 3 };
 const MessageType = { BOT: 2 };
@@ -109,6 +116,97 @@ function writeJsonSecure(filePath, data) {
   try {
     fs.chmodSync(filePath, 0o600);
   } catch {}
+}
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(quoteCacheWaitBuf, 0, 0, ms);
+  } catch {}
+}
+
+function isQuoteCacheEntry(value) {
+  if (!value || typeof value !== "object") return false;
+  return (
+    (value.role === "in" || value.role === "out") &&
+    typeof value.text === "string" &&
+    typeof value.ts === "number" &&
+    Number.isFinite(value.ts)
+  );
+}
+
+function pruneQuoteCache(cache, now) {
+  const kept = [];
+  for (const [id, entry] of Object.entries(cache)) {
+    if (!id || !isQuoteCacheEntry(entry)) continue;
+    if (now - entry.ts > QUOTE_CACHE_TTL_MS) continue;
+    kept.push([id, entry]);
+  }
+  kept.sort((a, b) => b[1].ts - a[1].ts);
+  const out = {};
+  for (const [id, entry] of kept.slice(0, QUOTE_CACHE_MAX_ENTRIES)) out[id] = entry;
+  return out;
+}
+
+// Keep this lock protocol in sync with StateStore.mergeQuoteCacheEntries in src/state.ts.
+function mergeQuoteCacheEntries(entries) {
+  if (!entries || typeof entries !== "object") return;
+  const incoming = Object.entries(entries).filter(([id, entry]) => Boolean(id) && isQuoteCacheEntry(entry));
+  if (incoming.length === 0) return;
+
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+  } catch {}
+  const deadline = Date.now() + QUOTE_CACHE_LOCK_TIMEOUT_MS;
+  let lockFd = null;
+  try {
+    while (true) {
+      try {
+        lockFd = fs.openSync(QUOTE_CACHE_LOCK_FILE, "wx", 0o600);
+        break;
+      } catch (err) {
+        if (err?.code !== "EEXIST") return;
+        try {
+          const stat = fs.statSync(QUOTE_CACHE_LOCK_FILE);
+          if (Date.now() - stat.mtimeMs > QUOTE_CACHE_LOCK_STALE_MS) {
+            fs.unlinkSync(QUOTE_CACHE_LOCK_FILE);
+            continue;
+          }
+        } catch {}
+        if (Date.now() >= deadline) return;
+        sleepSync(10);
+      }
+    }
+    try {
+      const raw = readJson(QUOTE_CACHE_FILE, {});
+      const current = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+      const merged = { ...current };
+      for (const [id, entry] of incoming) merged[id] = entry;
+      const next = pruneQuoteCache(merged, Date.now());
+      const tmp = `${QUOTE_CACHE_FILE}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+      try {
+        fs.writeFileSync(tmp, JSON.stringify(next), { encoding: "utf-8", mode: 0o600 });
+        fs.renameSync(tmp, QUOTE_CACHE_FILE);
+        try {
+          fs.chmodSync(QUOTE_CACHE_FILE, 0o600);
+        } catch {}
+      } catch {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {}
+      }
+    } finally {
+      try {
+        if (lockFd !== null) fs.closeSync(lockFd);
+      } catch {}
+      try {
+        fs.unlinkSync(QUOTE_CACHE_LOCK_FILE);
+      } catch {}
+    }
+  } catch {
+    try {
+      if (lockFd !== null) fs.closeSync(lockFd);
+    } catch {}
+  }
 }
 
 function buildBaseInfo() {
@@ -309,23 +407,50 @@ async function cmdSend(args) {
   const cdnBaseUrl = account.cdnBaseUrl || DEFAULT_CDN_BASE_URL;
   const contextToken = contextTokens[to];
 
+  const quoteEntries = {};
+  const quoteTimestamp = Date.now();
+
   if (text.trim()) {
     for (const chunk of splitLongText(text.trim())) {
       if (!chunk) continue;
-      await sendItem(
+      const sent = await sendItem(
         baseUrl,
         account.botToken,
         to,
         { type: MessageItemType.TEXT, text_item: { text: chunk } },
         contextToken,
       );
+      if (sent?.serverMessageId) {
+        quoteEntries[String(sent.serverMessageId)] = {
+          role: "out",
+          text: chunk,
+          ts: quoteTimestamp,
+        };
+      }
     }
   }
 
   for (const fp of files) {
     if (!fp) continue;
-    await sendMedia(baseUrl, cdnBaseUrl, account.botToken, to, fp, contextToken);
+    const sent = await sendMedia(baseUrl, cdnBaseUrl, account.botToken, to, fp, contextToken);
+    if (sent?.serverMessageId) {
+      const ext = path.extname(fp).toLowerCase();
+      const mediaKind = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].includes(ext)
+        ? "image"
+        : [".mp4", ".mov", ".m4v"].includes(ext)
+          ? "video"
+          : "file";
+      quoteEntries[String(sent.serverMessageId)] = {
+        role: "out",
+        text: "",
+        ts: quoteTimestamp,
+        mediaKind,
+        fileName: path.basename(fp),
+      };
+    }
   }
+
+  if (Object.keys(quoteEntries).length > 0) mergeQuoteCacheEntries(quoteEntries);
 
   const typingTickets = readJson(TYPING_TICKETS_FILE, {});
   if (typingTickets[to]) {

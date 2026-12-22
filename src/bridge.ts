@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_BASE_URL,
   DEFAULT_CDN_BASE_URL,
+  MessageItemType,
   MessageType,
   STALE_TOKEN_ERRCODE,
   TypingStatus,
@@ -17,9 +18,14 @@ import {
   notifyStart,
   notifyStop,
   pollQRStatus,
+  reconstructPartialQuote,
   sendText,
   sendTyping,
-  type FetchLike
+  type DownloadedMedia,
+  type ExtractedMessageContent,
+  type FetchLike,
+  type WeixinMessage,
+  type WeixinMessageItem
 } from './ilink'
 import type {
   ConfigUpdateInput,
@@ -37,7 +43,14 @@ import {
   resolveDefaultBotName,
   resolveEntryBotName
 } from './routing'
-import { StateStore, type AccountRecord, type PendingReqEntry, type PendingReqMeta } from './state'
+import {
+  StateStore,
+  type AccountRecord,
+  type PendingReqEntry,
+  type PendingReqMeta,
+  type QuoteCacheEntry,
+  type QuoteMediaKind
+} from './state'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = path.resolve(__dirname, '..')
@@ -46,6 +59,25 @@ const DEFAULT_CLI_PATH = path.join(PLUGIN_ROOT, 'bin', 'orca-weixin.mjs')
 
 const DIRECT_SUBCHAT_TITLE = '微信 ClawBot'
 const BRIDGE_TERMINAL_TITLE = 'WeChat Bridge'
+
+function quoteMediaKindForItem(item: WeixinMessageItem | undefined): QuoteMediaKind | undefined {
+  if (!item) return undefined
+  if (item.type === MessageItemType.IMAGE) return 'image'
+  if (item.type === MessageItemType.VIDEO) return 'video'
+  if (item.type === MessageItemType.FILE) return 'file'
+  if (item.type === MessageItemType.VOICE) return 'voice'
+  return undefined
+}
+
+function formatQuoteCacheEntry(entry: QuoteCacheEntry): string {
+  const text = typeof entry.text === 'string' ? entry.text.trim() : ''
+  if (text) return text
+  if (entry.mediaKind === 'image') return '[图片]'
+  if (entry.mediaKind === 'video') return '[视频]'
+  if (entry.mediaKind === 'voice') return '[语音]'
+  if (entry.mediaKind === 'file') return entry.fileName ? `[文件] ${entry.fileName}` : '[文件]'
+  return entry.fileName ? `[文件] ${entry.fileName}` : ''
+}
 // The bridge terminal only has to stay alive; it runs no bridge logic. Windows
 // terminals start in PowerShell, where the bash form below is a ParserError and
 // leaves the terminal looking connected while running nothing.
@@ -406,6 +438,85 @@ export class WeixinBridgeService {
 
   private log(msg: string): void {
     this.onLog?.(`[weixin] ${msg}`)
+  }
+
+  private resolveQuoteSummary(extracted: ExtractedMessageContent): string {
+    const quote = extracted.quote
+    if (!quote) return extracted.quoteSummary
+    if (quote.summary) return quote.summary
+    const refId = quote.refId
+    if (!refId) return ''
+    const entry = this.store.getQuoteCacheEntry(refId)
+    if (!entry) return `（未能从本地缓存还原被引用消息，id=${refId}）`
+    if (quote.partial) {
+      const selected = reconstructPartialQuote(entry.text ?? '', quote.partial)
+      if (selected !== null) {
+        const trimmed = selected.trim()
+        if (trimmed) return trimmed
+      }
+    }
+    const cached = formatQuoteCacheEntry(entry)
+    if (cached) return cached
+    return `（未能从本地缓存还原被引用消息，id=${refId}）`
+  }
+
+  private cacheInboundQuote(
+    msg: WeixinMessage,
+    text: string,
+    mediaItems: WeixinMessageItem[],
+    downloaded: DownloadedMedia[]
+  ): void {
+    const ids: string[] = []
+    const addId = (value: unknown) => {
+      let id = ''
+      if (typeof value === 'string') id = value.trim()
+      else if (typeof value === 'number' && Number.isFinite(value)) id = String(value)
+      if (id && !ids.includes(id)) ids.push(id)
+    }
+    addId(msg.message_id)
+    addId(msg.svr_id)
+    for (const item of msg.item_list ?? []) {
+      addId(item.msg_id)
+      addId(item.svr_id)
+    }
+    if (ids.length === 0) return
+    const firstMedia = mediaItems[0]
+    const mediaKind = quoteMediaKindForItem(firstMedia)
+    const fileName = downloaded.find((d) => d.fileName)?.fileName ?? firstMedia?.file_item?.file_name
+    const entry: QuoteCacheEntry = {
+      role: 'in',
+      text,
+      ts: Date.now(),
+      ...(mediaKind ? { mediaKind } : {}),
+      ...(fileName ? { fileName } : {})
+    }
+    if (!entry.text && !entry.mediaKind) return
+    const entries: Record<string, QuoteCacheEntry> = {}
+    for (const id of ids) entries[id] = entry
+    this.store.mergeQuoteCacheEntries(entries)
+  }
+
+  private cacheOutboundTextResults(
+    results: Array<{ serverMessageId?: string; text?: string }>,
+    fallbackText?: string
+  ): void {
+    const entries: Record<string, QuoteCacheEntry> = {}
+    const now = Date.now()
+    for (const result of results) {
+      const id = typeof result.serverMessageId === 'string' ? result.serverMessageId.trim() : ''
+      if (!id) continue
+      const text = typeof result.text === 'string' ? result.text : (fallbackText ?? '')
+      entries[id] = { role: 'out', text, ts: now }
+    }
+    if (Object.keys(entries).length > 0) this.store.mergeQuoteCacheEntries(entries)
+  }
+
+  private async sendTextCached(
+    opts: Parameters<typeof sendText>[0]
+  ): Promise<Awaited<ReturnType<typeof sendText>>> {
+    const results = await sendText(opts)
+    this.cacheOutboundTextResults(results, opts.text)
+    return results
   }
 
   /** Append the full failure (argv + stdout + stderr) to <state>/errors.log; returns the path. */
@@ -1411,7 +1522,9 @@ export class WeixinBridgeService {
             this.store.setContextToken(fromUserId, msg.context_token)
           }
 
-          const { text, quoteSummary, mediaItems } = extractMessageContent(msg)
+          const extracted = extractMessageContent(msg)
+          const { text, mediaItems } = extracted
+          const quoteSummary = this.resolveQuoteSummary(extracted)
           const downloaded = []
           for (const mItem of mediaItems) {
             try {
@@ -1426,6 +1539,7 @@ export class WeixinBridgeService {
               this.log(`Media download failed: ${String(err)}`)
             }
           }
+          this.cacheInboundQuote(msg, text, mediaItems, downloaded)
 
           if (!text && downloaded.length === 0) continue
 
@@ -1442,7 +1556,7 @@ export class WeixinBridgeService {
               defaultBot,
               bots: this.bots
             })
-            await sendText({
+            await this.sendTextCached({
               baseUrl,
               token,
               to: fromUserId,
@@ -1465,7 +1579,7 @@ export class WeixinBridgeService {
             const resolved = resolveBotName(routeInfo.rawTarget, this.bots)
             if (!resolved) {
               const available = this.bots.map((b) => b.name).join('、') || entryBot
-              await sendText({
+              await this.sendTextCached({
                 baseUrl,
                 token,
                 to: fromUserId,
@@ -1476,7 +1590,7 @@ export class WeixinBridgeService {
               continue
             }
             this.store.saveConfig({ defaultBot: resolved })
-            await sendText({
+            await this.sendTextCached({
               baseUrl,
               token,
               to: fromUserId,
@@ -1501,7 +1615,7 @@ export class WeixinBridgeService {
           const targetBot = routeInfo.botName || entryBot
           if (this.bots.length === 0) {
             const reason = '本机 Orca 里还没有可用的 Bot，插件没有可投递的目标。先在 Orca 里创建/打开一个 Bot，再把插件设置里的入口 Bot 填成它的名字。'
-            await sendText({
+            await this.sendTextCached({
               baseUrl,
               token,
               to: fromUserId,
@@ -1521,7 +1635,7 @@ export class WeixinBridgeService {
           }
           const effectiveText = routeInfo.cleanText
           if (!effectiveText && downloaded.length === 0) {
-            await sendText({
+            await this.sendTextCached({
               baseUrl,
               token,
               to: fromUserId,
@@ -1652,7 +1766,7 @@ export class WeixinBridgeService {
               status: 'error'
             })
             this.emit()
-            await sendText({
+            await this.sendTextCached({
               baseUrl,
               token,
               to: fromUserId,
@@ -1766,7 +1880,7 @@ export class WeixinBridgeService {
           Boolean(label) && (Boolean(reqMeta?.explicit) || label.toLowerCase() !== entryBot.toLowerCase())
         const finalReply = showPrefix ? `【${label}】\n${bodyText}` : bodyText
 
-        await sendText({
+        await this.sendTextCached({
           baseUrl,
           token,
           to: toUserId,

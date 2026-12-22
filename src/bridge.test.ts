@@ -1,6 +1,10 @@
+import crypto from 'node:crypto'
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
 import {
   WeixinBridgeService,
@@ -9,6 +13,11 @@ import {
   resolveBridgeTerminalCommand,
   resolveOrcaBin
 } from './bridge'
+import { splitLongText } from './ilink'
+import { formatAgentsListReply } from './routing'
+import { StateStore, type QuoteCache } from './state'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 function withUnsetTerminalHandle<T>(fn: () => Promise<T> | T): Promise<T> | T {
   const prev = process.env.ORCA_TERMINAL_HANDLE
@@ -437,6 +446,9 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
             contextToken: msg.context_token,
             text: msg.item_list[0].text_item.text
           })
+          return new Response(`{"ret":0,"message_id":75411940000000000${sentWeixin.length}}`, {
+            status: 200
+          })
         }
         return Response.json({ ret: 0 })
       }
@@ -491,6 +503,11 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
       assert.ok(bridge.store.getDeliveredReplies()['msg_real_answer'], 'first reply should be marked delivered')
       assert.ok(bridge.store.getDeliveredReplies()['msg_followup_answer'], 'second reply should be marked delivered')
       assert.ok(bridge.store.getRelayReqs()['msg_req_unified_1'], 'request metadata should be preserved for later replies')
+      assert.equal(
+        bridge.store.getQuoteCacheEntry('754119400000000001')?.text,
+        '你好，已通过 orchestration reply 回复！'
+      )
+      assert.equal(bridge.store.getQuoteCacheEntry('754119400000000002')?.text, '这是第二条跟进回复。')
     } finally {
       await bridge.dispose()
       fs.rmSync(root, { recursive: true, force: true })
@@ -868,5 +885,432 @@ test('drain() waits for loops, flushes ready replies, preserves binding/cursor/p
       fs.rmSync(root, { recursive: true, force: true })
     }
   })
+})
+
+test('inbound quotes resolve inline text, inbound ids, outbound ids, svr_id, partial md5, and cache misses', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-quote-resolve-'))
+    const prompts: string[] = []
+    let promptSeq = 0
+    const bots = [
+      { id: 'b1', name: 'Entry', agent: 'antigravity' },
+      { id: 'b2', name: 'Codex', agent: 'codex' }
+    ]
+    const outboundText = formatAgentsListReply({
+      routingMode: 'unified',
+      entryBot: 'Entry',
+      defaultBot: 'Entry',
+      bots
+    })
+    const outboundId = '7541194275067674248'
+    const baselineId = '7541194223888647432'
+    const partialSelected = '统一入口模式（入口：Entry，当前默认回答：Entry）'
+    assert.ok(outboundText.includes(partialSelected))
+    const partialMd5 = crypto.createHash('md5').update(partialSelected, 'utf-8').digest('hex')
+
+    const batches: Array<Array<Record<string, unknown>>> = [
+      [
+        {
+          message_id: baselineId,
+          from_user_id: 'owner',
+          message_type: 1,
+          context_token: 'ctx-a',
+          item_list: [
+            { type: 1, msg_id: 'v1:15338162902356707764', text_item: { text: '抓包测试A' } }
+          ]
+        },
+        {
+          message_id: '7541194223888647499',
+          from_user_id: 'owner',
+          message_type: 1,
+          context_token: 'ctx-b',
+          item_list: [{ type: 1, text_item: { text: '/agents' } }]
+        }
+      ],
+      [
+        {
+          message_id: '7541194350443398601',
+          from_user_id: 'owner',
+          message_type: 1,
+          context_token: 'ctx-1',
+          item_list: [
+            {
+              type: 1,
+              msg_id: 'v1:15485516251173917588',
+              ref_msg: { message_item: { type: 0, msg_id: outboundId } },
+              text_item: { text: '测试1引用mojo' }
+            }
+          ]
+        },
+        {
+          message_id: '7541194350443398602',
+          from_user_id: 'owner',
+          message_type: 1,
+          context_token: 'ctx-2',
+          item_list: [
+            {
+              type: 1,
+              ref_msg: { message_item: { type: 0, msg_id: baselineId } },
+              text_item: { text: '测试2引用自己' }
+            }
+          ]
+        },
+        {
+          message_id: '7541194350443398603',
+          from_user_id: 'owner',
+          message_type: 1,
+          context_token: 'ctx-3',
+          item_list: [
+            {
+              type: 1,
+              ref_msg: {
+                message_item: { type: 0, msg_id: outboundId },
+                partial_text: {
+                  start: partialSelected[0],
+                  end: partialSelected[partialSelected.length - 1],
+                  startindex: 0,
+                  endindex: 0,
+                  quotemd5: partialMd5
+                }
+              },
+              text_item: { text: '测试3局部引用' }
+            }
+          ]
+        },
+        {
+          message_id: '7541194350443398604',
+          from_user_id: 'owner',
+          message_type: 1,
+          context_token: 'ctx-4',
+          item_list: [
+            {
+              type: 1,
+              ref_msg: { svr_id: baselineId },
+              text_item: { text: '测试4svr回退' }
+            }
+          ]
+        },
+        {
+          message_id: '7541194350443398605',
+          from_user_id: 'owner',
+          message_type: 1,
+          context_token: 'ctx-5',
+          item_list: [
+            {
+              type: 1,
+              ref_msg: {
+                title: '旧标题',
+                message_item: { msg_id: outboundId, text_item: { text: '旧内联正文' } }
+              },
+              text_item: { text: '测试5内联优先' }
+            }
+          ]
+        },
+        {
+          message_id: '7541194350443398606',
+          from_user_id: 'owner',
+          message_type: 1,
+          context_token: 'ctx-6',
+          item_list: [
+            {
+              type: 1,
+              ref_msg: { message_item: { type: 0, msg_id: '9999999999999999999' } },
+              text_item: { text: '测试6缓存未命中' }
+            }
+          ]
+        }
+      ]
+    ]
+    let pollIndex = 0
+    const bridge = new WeixinBridgeService({
+      stateDir: root,
+      runOrca(args) {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return JSON.stringify({ result: { bots } })
+        }
+        if (args[0] === 'terminal' && args[1] === 'list') {
+          return JSON.stringify({
+            result: { terminals: [{ handle: 'term_bridge', title: 'WeChat Bridge', connected: true }] }
+          })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'send') {
+          const bodyIdx = args.indexOf('--body-file')
+          if (bodyIdx !== -1 && args[bodyIdx + 1]) {
+            prompts.push(fs.readFileSync(args[bodyIdx + 1], 'utf-8'))
+          }
+          promptSeq += 1
+          return JSON.stringify({ result: { messageId: `msg_quote_${promptSeq}` } })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return JSON.stringify({ result: { messages: [] } })
+        }
+        throw new Error(`Unexpected orca command: ${args.join(' ')}`)
+      },
+      async fetchFn(url, init) {
+        if (String(url).endsWith('/getupdates')) {
+          const msgs = batches[pollIndex] ?? []
+          pollIndex += 1
+          return Response.json({ msgs })
+        }
+        if (String(url).endsWith('/sendmessage')) {
+          const { msg } = JSON.parse(String(init?.body))
+          assert.equal(msg.item_list[0].text_item.text, outboundText)
+          return new Response(`{"ret":0,"message_id":${outboundId}}`, { status: 200 })
+        }
+        return Response.json({ ret: 0 })
+      }
+    })
+
+    try {
+      bridge.store.saveAccount({
+        accountId: 'acc-quote',
+        botToken: 'tok-quote',
+        ownerUserId: 'owner',
+        baseUrl: 'https://example.invalid',
+        cdnBaseUrl: '',
+        savedAt: ''
+      })
+      bridge.store.saveConfig({ routingMode: 'unified', entryBot: 'Entry', defaultBot: 'Entry' })
+
+      await bridge.start()
+      const deadline = Date.now() + 4000
+      while (prompts.length < 7 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.equal(prompts.length, 7)
+
+      assert.equal(bridge.store.getQuoteCacheEntry(baselineId)?.text, '抓包测试A')
+      assert.equal(bridge.store.getQuoteCacheEntry(baselineId)?.role, 'in')
+      assert.equal(bridge.store.getQuoteCacheEntry('v1:15338162902356707764')?.text, '抓包测试A')
+      assert.equal(bridge.store.getQuoteCacheEntry(outboundId)?.text, outboundText)
+      assert.equal(bridge.store.getQuoteCacheEntry(outboundId)?.role, 'out')
+
+      assert.match(prompts[0], /抓包测试A/)
+      assert.ok(!prompts[0].includes('> 引用：'))
+      assert.ok(prompts[1].includes(`> 引用：${outboundText}`), 'outbound serverMessageId should resolve')
+      assert.ok(prompts[2].includes('> 引用：抓包测试A'), 'top-level inbound message_id should resolve')
+      assert.ok(prompts[3].includes(`> 引用：${partialSelected}`), 'partial_text md5 should resolve')
+      assert.ok(prompts[4].includes('> 引用：抓包测试A'), 'svr_id fallback should resolve')
+      assert.ok(prompts[5].includes('> 引用：旧标题 | 旧内联正文'), 'inline quote should take priority')
+      assert.ok(
+        prompts[6].includes('> 引用：（未能从本地缓存还原被引用消息，id=9999999999999999999）'),
+        'cache miss should emit fallback hint'
+      )
+    } finally {
+      await bridge.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('long outbound replies cache every split chunk by serverMessageId', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-long-quote-'))
+    const bots = Array.from({ length: 100 }, (_, i) => ({
+      id: `b${i}`,
+      name: `Bot${String(i).padStart(3, '0')}_${'x'.repeat(30)}`,
+      agent: 'antigravity'
+    }))
+    const entryBot = bots[0].name
+    const expectedReply = formatAgentsListReply({
+      routingMode: 'unified',
+      entryBot,
+      defaultBot: entryBot,
+      bots
+    })
+    const chunks = splitLongText(expectedReply)
+    assert.ok(chunks.length >= 2)
+    const ids = [
+      '7541195000000000001',
+      '7541195000000000002',
+      '7541195000000000003',
+      '7541195000000000004'
+    ]
+    const sentTexts: string[] = []
+    let polls = 0
+    const bridge = new WeixinBridgeService({
+      stateDir: root,
+      runOrca(args) {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return JSON.stringify({ result: { bots } })
+        }
+        if (args[0] === 'terminal' && args[1] === 'list') {
+          return JSON.stringify({
+            result: { terminals: [{ handle: 'term_bridge', title: 'WeChat Bridge', connected: true }] }
+          })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return JSON.stringify({ result: { messages: [] } })
+        }
+        throw new Error(`Unexpected orca command: ${args.join(' ')}`)
+      },
+      async fetchFn(url, init) {
+        if (String(url).endsWith('/getupdates')) {
+          if (polls++ === 0) {
+            return Response.json({
+              msgs: [
+                {
+                  message_id: '7541195000000000099',
+                  from_user_id: 'owner',
+                  message_type: 1,
+                  context_token: 'ctx-long',
+                  item_list: [{ type: 1, text_item: { text: '/agents' } }]
+                }
+              ]
+            })
+          }
+          return Response.json({ msgs: [] })
+        }
+        if (String(url).endsWith('/sendmessage')) {
+          const { msg } = JSON.parse(String(init?.body))
+          const text = msg.item_list[0].text_item.text
+          sentTexts.push(text)
+          const id = ids[sentTexts.length - 1] ?? '7541195000000000009'
+          return new Response(`{"ret":0,"message_id":${id}}`, { status: 200 })
+        }
+        return Response.json({ ret: 0 })
+      }
+    })
+
+    try {
+      bridge.store.saveAccount({
+        accountId: 'acc-long',
+        botToken: 'tok-long',
+        ownerUserId: 'owner',
+        baseUrl: 'https://example.invalid',
+        cdnBaseUrl: '',
+        savedAt: ''
+      })
+      bridge.store.saveConfig({ routingMode: 'unified', entryBot, defaultBot: entryBot })
+
+      await bridge.start()
+      const deadline = Date.now() + 4000
+      while (sentTexts.length < chunks.length && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.equal(sentTexts.length, chunks.length)
+      assert.deepEqual(sentTexts, chunks)
+      for (let i = 0; i < chunks.length; i++) {
+        const entry = bridge.store.getQuoteCacheEntry(ids[i])
+        assert.ok(entry, `chunk ${i} should be cached under ${ids[i]}`)
+        assert.equal(entry?.text, chunks[i])
+        assert.equal(entry?.role, 'out')
+      }
+    } finally {
+      await bridge.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('quote cache prunes expired entries and keeps at most the newest 2000', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-quote-retention-'))
+  const store = new StateStore(root)
+  try {
+    const now = Date.now()
+    const entries: QuoteCache = {
+      expired: { role: 'in', text: 'old', ts: now - 31 * 24 * 3600_000 }
+    }
+    for (let i = 0; i < 2005; i++) {
+      entries[`id-${i}`] = { role: 'in', text: `t${i}`, ts: now - (2005 - i) }
+    }
+    store.mergeQuoteCacheEntries(entries)
+    const raw = JSON.parse(fs.readFileSync(path.join(root, 'quote-cache.json'), 'utf-8')) as QuoteCache
+    assert.equal(store.getQuoteCacheEntry('expired'), null)
+    assert.equal(Object.keys(raw).length, 2000)
+    assert.equal(raw['id-2004']?.text, 't2004')
+    assert.equal(raw['id-5']?.text, 't5')
+    assert.equal(raw['id-4'], undefined)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('CLI send writes quote cache and concurrent CLI sends merge without losing entries', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-cli-quote-'))
+  const received: Array<{ text: string; to: string }> = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => {
+      body += String(chunk)
+    })
+    req.on('end', () => {
+      try {
+        if (String(req.url || '').includes('sendmessage')) {
+          const payload = JSON.parse(body) as {
+            msg?: { to_user_id?: string; item_list?: Array<{ text_item?: { text?: string } }> }
+          }
+          const text = String(payload.msg?.item_list?.[0]?.text_item?.text ?? '')
+          received.push({ text, to: String(payload.msg?.to_user_id ?? '') })
+          const id = text.includes('A')
+            ? '7541196000000000001'
+            : text.includes('B')
+              ? '7541196000000000002'
+              : '7541196000000000003'
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(`{"ret":0,"message_id":${id}}`)
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end('{"ret":0}')
+      } catch {
+        res.writeHead(500)
+        res.end('error')
+      }
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  const port = typeof address === 'object' && address ? address.port : 0
+  const cliPath = path.resolve(__dirname, '../bin/orca-weixin.mjs')
+  const runCli = (text: string) =>
+    new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
+      execFile(
+        process.execPath,
+        [cliPath, 'send', '--to', 'owner', '--text', text],
+        { env: { ...process.env, ORCA_WEIXIN_STATE_DIR: root }, timeout: 15_000 },
+        (err, stdout, stderr) => {
+          const rawCode = (err as { code?: unknown } | null)?.code
+          resolve({
+            code: err ? (typeof rawCode === 'number' ? rawCode : 1) : 0,
+            stdout: String(stdout),
+            stderr: String(stderr)
+          })
+        }
+      )
+    })
+
+  try {
+    fs.writeFileSync(
+      path.join(root, 'account.json'),
+      JSON.stringify({
+        accountId: 'acc-cli',
+        botToken: 'tok-cli',
+        ownerUserId: 'owner',
+        baseUrl: `http://127.0.0.1:${port}`,
+        cdnBaseUrl: '',
+        savedAt: ''
+      })
+    )
+    const results = await Promise.all([runCli('msgA'), runCli('msgB'), runCli('msgC')])
+    for (const result of results) {
+      assert.equal(result.code, 0, result.stderr)
+    }
+    const cache = JSON.parse(fs.readFileSync(path.join(root, 'quote-cache.json'), 'utf-8')) as Record<
+      string,
+      { role?: string; text?: string }
+    >
+    assert.equal(cache['7541196000000000001']?.role, 'out')
+    assert.equal(cache['7541196000000000001']?.text, 'msgA')
+    assert.equal(cache['7541196000000000002']?.text, 'msgB')
+    assert.equal(cache['7541196000000000003']?.text, 'msgC')
+    assert.equal(received.length, 3)
+  } finally {
+    await new Promise<void>((resolve) => {
+      ;(server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.()
+      server.close(() => resolve())
+    })
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })
 

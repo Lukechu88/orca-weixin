@@ -27,7 +27,57 @@ export interface PendingReqEntry extends PendingReqMeta {
   requestId: string
 }
 
+export type QuoteMediaKind = 'image' | 'file' | 'video' | 'voice'
+
+export interface QuoteCacheEntry {
+  role: 'in' | 'out'
+  text: string
+  ts: number
+  mediaKind?: QuoteMediaKind
+  fileName?: string
+}
+
+export type QuoteCache = Record<string, QuoteCacheEntry>
+
 const REQ_TTL_MS = 24 * 3600_000
+
+const QUOTE_CACHE_FILE = 'quote-cache.json'
+const QUOTE_CACHE_LOCK_FILE = 'quote-cache.lock'
+const QUOTE_CACHE_MAX_ENTRIES = 2000
+const QUOTE_CACHE_TTL_MS = 30 * 24 * 3600_000
+const QUOTE_CACHE_LOCK_STALE_MS = 5_000
+const QUOTE_CACHE_LOCK_TIMEOUT_MS = 1_500
+const quoteCacheWaitBuf = new Int32Array(new SharedArrayBuffer(4))
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(quoteCacheWaitBuf, 0, 0, ms)
+  } catch {}
+}
+
+function isQuoteCacheEntry(value: unknown): value is QuoteCacheEntry {
+  if (!value || typeof value !== 'object') return false
+  const entry = value as Partial<QuoteCacheEntry>
+  return (
+    (entry.role === 'in' || entry.role === 'out') &&
+    typeof entry.text === 'string' &&
+    typeof entry.ts === 'number' &&
+    Number.isFinite(entry.ts)
+  )
+}
+
+function pruneQuoteCache(cache: QuoteCache, now: number): QuoteCache {
+  const kept: Array<[string, QuoteCacheEntry]> = []
+  for (const [id, entry] of Object.entries(cache)) {
+    if (!id || !isQuoteCacheEntry(entry)) continue
+    if (now - entry.ts > QUOTE_CACHE_TTL_MS) continue
+    kept.push([id, entry])
+  }
+  kept.sort((a, b) => b[1].ts - a[1].ts)
+  const out: QuoteCache = {}
+  for (const [id, entry] of kept.slice(0, QUOTE_CACHE_MAX_ENTRIES)) out[id] = entry
+  return out
+}
 
 export function resolveDefaultStateDir(): string {
   if (process.env.ORCA_WEIXIN_STATE_DIR?.trim()) {
@@ -243,6 +293,96 @@ export class StateStore {
 
   clearPendingReqs(): void {
     this.deleteFile('pending-reqs.json')
+  }
+
+  // -------------------------------------------------------------------------
+  // Local quote cache: referenced message IDs -> recent text/media summaries
+  // -------------------------------------------------------------------------
+
+  getQuoteCacheEntry(id: string): QuoteCacheEntry | null {
+    const key = typeof id === 'string' ? id.trim() : ''
+    if (!key) return null
+    const raw = this.readJson<QuoteCache>(QUOTE_CACHE_FILE, {})
+    const cache = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+    const entry = cache[key]
+    if (!isQuoteCacheEntry(entry)) return null
+    if (Date.now() - entry.ts > QUOTE_CACHE_TTL_MS) return null
+    return entry
+  }
+
+  getQuoteCache(): QuoteCache {
+    const raw = this.readJson<QuoteCache>(QUOTE_CACHE_FILE, {})
+    const cache = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+    return pruneQuoteCache(cache, Date.now())
+  }
+
+  /**
+   * Merge entries into quote-cache.json without losing concurrent updates from the CLI helper:
+   * both writers take quote-cache.lock and re-read the file inside the lock before atomic rename.
+   * Cache failures are best-effort and never break message handling.
+   */
+  mergeQuoteCacheEntries(entries: QuoteCache): void {
+    if (!entries || typeof entries !== 'object') return
+    const incoming = Object.entries(entries).filter(([id, entry]) => Boolean(id) && isQuoteCacheEntry(entry))
+    if (incoming.length === 0) return
+    try {
+      this.ensureDirs()
+    } catch {}
+
+    const lockPath = this.filePath(QUOTE_CACHE_LOCK_FILE)
+    const deadline = Date.now() + QUOTE_CACHE_LOCK_TIMEOUT_MS
+    let lockFd: number | null = null
+    try {
+      while (true) {
+        try {
+          lockFd = fs.openSync(lockPath, 'wx', 0o600)
+          break
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code
+          if (code !== 'EEXIST') return
+          try {
+            const stat = fs.statSync(lockPath)
+            if (Date.now() - stat.mtimeMs > QUOTE_CACHE_LOCK_STALE_MS) {
+              fs.unlinkSync(lockPath)
+              continue
+            }
+          } catch {}
+          if (Date.now() >= deadline) return
+          sleepSync(10)
+        }
+      }
+      try {
+        const raw = this.readJson<QuoteCache>(QUOTE_CACHE_FILE, {})
+        const current = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+        const merged: QuoteCache = { ...current }
+        for (const [id, entry] of incoming) merged[id] = entry
+        const next = pruneQuoteCache(merged, Date.now())
+        const fp = this.filePath(QUOTE_CACHE_FILE)
+        const tmp = `${fp}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+        try {
+          fs.writeFileSync(tmp, JSON.stringify(next), { encoding: 'utf-8', mode: 0o600 })
+          fs.renameSync(tmp, fp)
+          try {
+            fs.chmodSync(fp, 0o600)
+          } catch {}
+        } catch {
+          try {
+            fs.unlinkSync(tmp)
+          } catch {}
+        }
+      } finally {
+        try {
+          if (lockFd !== null) fs.closeSync(lockFd)
+        } catch {}
+        try {
+          fs.unlinkSync(lockPath)
+        } catch {}
+      }
+    } catch {
+      try {
+        if (lockFd !== null) fs.closeSync(lockFd)
+      } catch {}
+    }
   }
 
   getActivity(limit = 20): ActivityEntry[] {

@@ -59,22 +59,49 @@ export interface MediaRef {
   encrypt_type?: number
 }
 
+export interface RefMessagePartialText {
+  start?: string
+  end?: string
+  startindex?: number
+  endindex?: number
+  quotemd5?: string
+}
+
+export interface RefMessageItem {
+  type?: number
+  create_time_ms?: number
+  update_time_ms?: number
+  is_completed?: boolean
+  msg_id?: string
+  svr_id?: string
+  text_item?: { text?: string }
+  button_item_list?: unknown[]
+  at_bot_username_list?: unknown[]
+}
+
+export interface RefMessage {
+  title?: string
+  svr_id?: string
+  msg_id?: string
+  message_item?: RefMessageItem
+  partial_text?: RefMessagePartialText
+}
+
 export interface WeixinMessageItem {
   type: number
   msg_id?: string
+  svr_id?: string
   text_item?: { text?: string }
   voice_item?: { text?: string }
   image_item?: { media?: MediaRef; aeskey?: string; mid_size?: number }
   file_item?: { media?: MediaRef; file_name?: string; len?: string }
   video_item?: { media?: MediaRef; video_size?: number }
-  ref_msg?: {
-    title?: string
-    message_item?: { text_item?: { text?: string } }
-  }
+  ref_msg?: RefMessage
 }
 
 export interface WeixinMessage {
   message_id?: string
+  svr_id?: string
   seq?: number
   create_time_ms?: number
   from_user_id?: string
@@ -124,10 +151,23 @@ export interface DownloadedMedia {
   fileName?: string
 }
 
+export interface ExtractedQuote {
+  refId?: string
+  summary: string
+  partial?: RefMessagePartialText
+}
+
 export interface ExtractedMessageContent {
   text: string
   quoteSummary: string
+  quote?: ExtractedQuote
   mediaItems: WeixinMessageItem[]
+}
+
+export interface SentTextResult {
+  clientId: string
+  serverMessageId?: string
+  text: string
 }
 
 export function buildBaseInfo(): { channel_version: string; bot_agent: string } {
@@ -547,10 +587,10 @@ export async function sendText(opts: {
   text: string
   contextToken?: string
   fetchFn?: FetchLike
-}): Promise<{ clientId: string; serverMessageId?: string }[]> {
+}): Promise<SentTextResult[]> {
   const { baseUrl = DEFAULT_BASE_URL, token, to, text, contextToken, fetchFn = fetch } = opts
   const chunks = splitLongText(String(text ?? '').trim())
-  const results: { clientId: string; serverMessageId?: string }[] = []
+  const results: SentTextResult[] = []
   for (const chunk of chunks) {
     if (!chunk) continue
     const r = await sendMessageItem({
@@ -561,7 +601,7 @@ export async function sendText(opts: {
       contextToken,
       fetchFn
     })
-    results.push(r)
+    results.push({ ...r, text: chunk })
   }
   return results
 }
@@ -784,19 +824,111 @@ export async function downloadInboundMedia(
   return null
 }
 
+function normalizeRefId(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed || undefined
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return undefined
+}
+
+function parsePartialText(raw: RefMessagePartialText | undefined | null): RefMessagePartialText | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const partial: RefMessagePartialText = {}
+  if (typeof raw.start === 'string') partial.start = raw.start
+  if (typeof raw.end === 'string') partial.end = raw.end
+  if (typeof raw.startindex === 'number' && Number.isFinite(raw.startindex)) {
+    partial.startindex = raw.startindex
+  }
+  if (typeof raw.endindex === 'number' && Number.isFinite(raw.endindex)) {
+    partial.endindex = raw.endindex
+  }
+  if (typeof raw.quotemd5 === 'string' && raw.quotemd5.trim()) {
+    partial.quotemd5 = raw.quotemd5.trim().toLowerCase()
+  }
+  return Object.keys(partial).length > 0 ? partial : undefined
+}
+
+function md5Hex(text: string): string {
+  return crypto.createHash('md5').update(text, 'utf-8').digest('hex')
+}
+
+/**
+ * Reconstructs a partial-quote selection from the cached full message text.
+ * Current WeChat clients send only boundary characters plus quotemd5 (startindex/endindex
+ * are commonly 0), so every candidate between start/end boundary pairs is verified by MD5.
+ */
+export function reconstructPartialQuote(
+  fullText: string,
+  partial: RefMessagePartialText | undefined | null
+): string | null {
+  if (typeof fullText !== 'string' || !fullText) return null
+  if (!partial || typeof partial !== 'object') return null
+  const start = typeof partial.start === 'string' ? partial.start : ''
+  const end = typeof partial.end === 'string' ? partial.end : ''
+  const expectedMd5 = typeof partial.quotemd5 === 'string' ? partial.quotemd5.trim().toLowerCase() : ''
+
+  // Use explicit indices only when they agree with the boundary characters (and MD5 if present).
+  if (
+    typeof partial.startindex === 'number' &&
+    typeof partial.endindex === 'number' &&
+    partial.startindex >= 0 &&
+    partial.endindex > partial.startindex &&
+    partial.endindex <= fullText.length
+  ) {
+    const indexed = fullText.slice(partial.startindex, partial.endindex)
+    if ((!start || indexed.startsWith(start)) && (!end || indexed.endsWith(end))) {
+      if (!expectedMd5 || md5Hex(indexed) === expectedMd5) return indexed
+    }
+  }
+
+  if (!start || !end) return null
+  let startPos = fullText.indexOf(start)
+  let checked = 0
+  const maxCandidates = 20_000
+  while (startPos !== -1) {
+    let endPos = fullText.indexOf(end, startPos)
+    while (endPos !== -1) {
+      const candidate = fullText.slice(startPos, endPos + end.length)
+      if (!expectedMd5 || md5Hex(candidate) === expectedMd5) return candidate
+      checked++
+      if (checked >= maxCandidates) return null
+      endPos = fullText.indexOf(end, endPos + 1)
+    }
+    startPos = fullText.indexOf(start, startPos + 1)
+  }
+  return null
+}
+
 export function extractMessageContent(msg: WeixinMessage): ExtractedMessageContent {
   const texts: string[] = []
   let quoteSummary = ''
+  let quote: ExtractedQuote | undefined
   const mediaItems: WeixinMessageItem[] = []
 
   for (const item of msg.item_list ?? []) {
     if (item.ref_msg) {
+      const ref = item.ref_msg
       const parts: string[] = []
-      if (item.ref_msg.title?.trim()) parts.push(item.ref_msg.title.trim())
-      if (item.ref_msg.message_item?.text_item?.text) {
-        parts.push(item.ref_msg.message_item.text_item.text)
+      if (ref.title?.trim()) parts.push(ref.title.trim())
+      if (ref.message_item?.text_item?.text) {
+        parts.push(ref.message_item.text_item.text)
       }
-      if (parts.length) quoteSummary = parts.join(' | ')
+      const inlineSummary = parts.join(' | ')
+      if (inlineSummary) quoteSummary = inlineSummary
+      const refId =
+        normalizeRefId(ref.message_item?.msg_id) ??
+        normalizeRefId(ref.svr_id) ??
+        normalizeRefId(ref.msg_id)
+      const partial = parsePartialText(ref.partial_text)
+      if (refId || inlineSummary || partial) {
+        quote = {
+          ...(refId ? { refId } : {}),
+          summary: inlineSummary,
+          ...(partial ? { partial } : {})
+        }
+      }
     }
     if (item.type === MessageItemType.TEXT && item.text_item?.text != null) {
       texts.push(String(item.text_item.text))
@@ -815,5 +947,10 @@ export function extractMessageContent(msg: WeixinMessage): ExtractedMessageConte
     }
   }
 
-  return { text: texts.join('\n').trim(), quoteSummary, mediaItems }
+  return {
+    text: texts.join('\n').trim(),
+    quoteSummary,
+    ...(quote ? { quote } : {}),
+    mediaItems
+  }
 }
