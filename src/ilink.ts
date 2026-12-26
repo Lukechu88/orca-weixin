@@ -59,22 +59,49 @@ export interface MediaRef {
   encrypt_type?: number
 }
 
+export interface RefMessagePartialText {
+  start?: string
+  end?: string
+  startindex?: number
+  endindex?: number
+  quotemd5?: string
+}
+
+export interface RefMessageItem {
+  type?: number
+  create_time_ms?: number
+  update_time_ms?: number
+  is_completed?: boolean
+  msg_id?: string
+  svr_id?: string
+  text_item?: { text?: string }
+  button_item_list?: unknown[]
+  at_bot_username_list?: unknown[]
+}
+
+export interface RefMessage {
+  title?: string
+  svr_id?: string
+  msg_id?: string
+  message_item?: RefMessageItem
+  partial_text?: RefMessagePartialText
+}
+
 export interface WeixinMessageItem {
   type: number
   msg_id?: string
+  svr_id?: string
   text_item?: { text?: string }
   voice_item?: { text?: string }
   image_item?: { media?: MediaRef; aeskey?: string; mid_size?: number }
   file_item?: { media?: MediaRef; file_name?: string; len?: string }
   video_item?: { media?: MediaRef; video_size?: number }
-  ref_msg?: {
-    title?: string
-    message_item?: { text_item?: { text?: string } }
-  }
+  ref_msg?: RefMessage
 }
 
 export interface WeixinMessage {
   message_id?: string
+  svr_id?: string
   seq?: number
   create_time_ms?: number
   from_user_id?: string
@@ -124,10 +151,34 @@ export interface DownloadedMedia {
   fileName?: string
 }
 
+export interface ExtractedQuote {
+  refId?: string
+  summary: string
+  partial?: RefMessagePartialText
+}
+
 export interface ExtractedMessageContent {
   text: string
   quoteSummary: string
+  quote?: ExtractedQuote
   mediaItems: WeixinMessageItem[]
+}
+
+export interface SentTextResult {
+  clientId: string
+  serverMessageId?: string
+  text: string
+}
+
+export interface SendTextOptions {
+  baseUrl?: string
+  token: string
+  to: string
+  text: string
+  contextToken?: string
+  fetchFn?: FetchLike
+  /** Called as soon as each chunk is accepted, so a later chunk failure cannot lose earlier IDs. */
+  onSent?: (result: SentTextResult) => void
 }
 
 export function buildBaseInfo(): { channel_version: string; bot_agent: string } {
@@ -540,17 +591,10 @@ export async function sendMessageItem(opts: {
   return { clientId, serverMessageId: resp.message_id }
 }
 
-export async function sendText(opts: {
-  baseUrl?: string
-  token: string
-  to: string
-  text: string
-  contextToken?: string
-  fetchFn?: FetchLike
-}): Promise<{ clientId: string; serverMessageId?: string }[]> {
-  const { baseUrl = DEFAULT_BASE_URL, token, to, text, contextToken, fetchFn = fetch } = opts
+export async function sendText(opts: SendTextOptions): Promise<SentTextResult[]> {
+  const { baseUrl = DEFAULT_BASE_URL, token, to, text, contextToken, fetchFn = fetch, onSent } = opts
   const chunks = splitLongText(String(text ?? '').trim())
-  const results: { clientId: string; serverMessageId?: string }[] = []
+  const results: SentTextResult[] = []
   for (const chunk of chunks) {
     if (!chunk) continue
     const r = await sendMessageItem({
@@ -561,7 +605,13 @@ export async function sendText(opts: {
       contextToken,
       fetchFn
     })
-    results.push(r)
+    const result: SentTextResult = { ...r, text: chunk }
+    results.push(result)
+    if (onSent) {
+      try {
+        onSent(result)
+      } catch {}
+    }
   }
   return results
 }
@@ -784,24 +834,146 @@ export async function downloadInboundMedia(
   return null
 }
 
+function normalizeRefId(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    return trimmed || undefined
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return undefined
+}
+
+function parsePartialText(raw: unknown): RefMessagePartialText | undefined {
+  if (raw === undefined) return undefined
+  // Presence of partial_text (even empty object / unknown fields / wrong type / null)
+  // must keep the quote marked as partial, never degrade it to a full quote.
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const source = raw as Record<string, unknown>
+  const partial: RefMessagePartialText = {}
+  if (typeof source.start === 'string') partial.start = source.start
+  if (typeof source.end === 'string') partial.end = source.end
+  if (typeof source.startindex === 'number' && Number.isFinite(source.startindex)) {
+    partial.startindex = source.startindex
+  }
+  if (typeof source.endindex === 'number' && Number.isFinite(source.endindex)) {
+    partial.endindex = source.endindex
+  }
+  if (typeof source.quotemd5 === 'string' && source.quotemd5.trim()) {
+    partial.quotemd5 = source.quotemd5.trim().toLowerCase()
+  }
+  return partial
+}
+
+function md5Hex(text: string): string {
+  return crypto.createHash('md5').update(text, 'utf-8').digest('hex')
+}
+
+/**
+ * Reconstructs a partial-quote selection from the cached full message text.
+ * Current WeChat clients send only boundary characters plus quotemd5 (startindex/endindex
+ * are commonly 0), so every candidate between start/end boundary pairs is verified by MD5.
+ * Without quotemd5 the entire candidate set must be unambiguous; startindex/endindex only
+ * act as a consistency hint, because their exact protocol semantics are unverified.
+ */
+export function reconstructPartialQuote(
+  fullText: string,
+  partial: RefMessagePartialText | undefined | null
+): string | null {
+  if (typeof fullText !== 'string' || !fullText) return null
+  if (fullText.length > 16_000) return null
+  if (!partial || typeof partial !== 'object') return null
+  const start = typeof partial.start === 'string' ? partial.start : ''
+  const end = typeof partial.end === 'string' ? partial.end : ''
+  const expectedMd5 = typeof partial.quotemd5 === 'string' ? partial.quotemd5.trim().toLowerCase() : ''
+
+  let indexHint: string | null = null
+  if (
+    typeof partial.startindex === 'number' &&
+    typeof partial.endindex === 'number' &&
+    Number.isInteger(partial.startindex) &&
+    Number.isInteger(partial.endindex) &&
+    partial.startindex >= 0 &&
+    partial.endindex > partial.startindex &&
+    partial.endindex <= fullText.length
+  ) {
+    const indexed = fullText.slice(partial.startindex, partial.endindex)
+    if ((!start || indexed.startsWith(start)) && (!end || indexed.endsWith(end))) {
+      if (expectedMd5) {
+        if (md5Hex(indexed) === expectedMd5) return indexed
+      } else {
+        indexHint = indexed
+      }
+    }
+  }
+
+  if (!start || !end) return null
+  let startPos = fullText.indexOf(start)
+  let checked = 0
+  const maxCandidates = 20_000
+  let uniqueCandidate: string | null = null
+  while (startPos !== -1) {
+    let endPos = fullText.indexOf(end, startPos)
+    while (endPos !== -1) {
+      const candidate = fullText.slice(startPos, endPos + end.length)
+      if (expectedMd5) {
+        if (md5Hex(candidate) === expectedMd5) return candidate
+      } else if (uniqueCandidate === null) {
+        uniqueCandidate = candidate
+      } else if (candidate !== uniqueCandidate) {
+        // Ambiguous without MD5: reject instead of letting an index hint pick a broad span.
+        return null
+      }
+      checked += 1
+      if (checked >= maxCandidates) return null
+      endPos = fullText.indexOf(end, endPos + 1)
+    }
+    startPos = fullText.indexOf(start, startPos + 1)
+  }
+  if (expectedMd5) return null
+  if (uniqueCandidate === null) return null
+  if (indexHint !== null && indexHint !== uniqueCandidate) return null
+  return uniqueCandidate
+}
+
 export function extractMessageContent(msg: WeixinMessage): ExtractedMessageContent {
   const texts: string[] = []
   let quoteSummary = ''
+  let quote: ExtractedQuote | undefined
   const mediaItems: WeixinMessageItem[] = []
 
   for (const item of msg.item_list ?? []) {
     if (item.ref_msg) {
+      const ref = item.ref_msg
       const parts: string[] = []
-      if (item.ref_msg.title?.trim()) parts.push(item.ref_msg.title.trim())
-      if (item.ref_msg.message_item?.text_item?.text) {
-        parts.push(item.ref_msg.message_item.text_item.text)
+      if (typeof ref.title === 'string' && ref.title.trim()) parts.push(ref.title.trim())
+      const inlineText = ref.message_item?.text_item?.text
+      if (typeof inlineText === 'string' && inlineText) {
+        parts.push(inlineText)
       }
-      if (parts.length) quoteSummary = parts.join(' | ')
+      const inlineSummary = parts.join(' | ')
+      const refId =
+        normalizeRefId(ref.message_item?.msg_id) ??
+        normalizeRefId(ref.svr_id) ??
+        normalizeRefId(ref.msg_id)
+      const partial = parsePartialText(ref.partial_text)
+      if (inlineSummary || refId || partial) {
+        const candidate: ExtractedQuote = {
+          ...(refId ? { refId } : {}),
+          summary: inlineSummary,
+          ...(partial ? { partial } : {})
+        }
+        if (inlineSummary) {
+          quoteSummary = inlineSummary
+          quote = candidate
+        } else if (!quote) {
+          quote = candidate
+        }
+      }
     }
     if (item.type === MessageItemType.TEXT && item.text_item?.text != null) {
       texts.push(String(item.text_item.text))
     } else if (item.type === MessageItemType.VOICE) {
-      if (item.voice_item?.text) {
+      if (typeof item.voice_item?.text === 'string' && item.voice_item.text) {
         texts.push(`[语音转文字] ${item.voice_item.text}`)
       } else {
         texts.push('[收到一条语音消息，微信未附带转写文本]')
@@ -815,5 +987,10 @@ export function extractMessageContent(msg: WeixinMessage): ExtractedMessageConte
     }
   }
 
-  return { text: texts.join('\n').trim(), quoteSummary, mediaItems }
+  return {
+    text: texts.join('\n').trim(),
+    quoteSummary,
+    ...(quote ? { quote } : {}),
+    mediaItems
+  }
 }
