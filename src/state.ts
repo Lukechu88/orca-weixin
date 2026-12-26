@@ -27,7 +27,142 @@ export interface PendingReqEntry extends PendingReqMeta {
   requestId: string
 }
 
+export type QuoteMediaKind = 'image' | 'file' | 'video' | 'voice'
+
+export interface QuoteCacheEntry {
+  role: 'in' | 'out'
+  text: string
+  ts: number
+  mediaKind?: QuoteMediaKind
+  fileName?: string
+}
+
+export type QuoteCache = Record<string, QuoteCacheEntry>
+
+interface QuoteCachePendingEntry {
+  accountId: string
+  id: string
+  entry: QuoteCacheEntry
+}
+
 const REQ_TTL_MS = 24 * 3600_000
+
+const QUOTE_CACHE_FILE = 'quote-cache.json'
+const QUOTE_CACHE_PENDING_DIR = 'quote-cache-pending'
+const QUOTE_CACHE_MAX_ENTRIES = 2000
+const QUOTE_CACHE_MAX_TEXT_CHARS = 16_000
+const QUOTE_CACHE_MAX_TOTAL_CHARS = 2_000_000
+const QUOTE_CACHE_TTL_MS = 30 * 24 * 3600_000
+
+function accountIdOf(account: { accountId?: unknown } | null | undefined): string {
+  return account && typeof account.accountId === 'string' ? account.accountId : ''
+}
+
+function isQuoteCacheEntry(value: unknown): value is QuoteCacheEntry {
+  if (!value || typeof value !== 'object') return false
+  const entry = value as Partial<QuoteCacheEntry>
+  if (entry.role !== 'in' && entry.role !== 'out') return false
+  if (typeof entry.text !== 'string' || entry.text.length > QUOTE_CACHE_MAX_TEXT_CHARS) return false
+  if (typeof entry.ts !== 'number' || !Number.isFinite(entry.ts)) return false
+  if (
+    entry.mediaKind !== undefined &&
+    entry.mediaKind !== 'image' &&
+    entry.mediaKind !== 'file' &&
+    entry.mediaKind !== 'video' &&
+    entry.mediaKind !== 'voice'
+  ) {
+    return false
+  }
+  if (entry.fileName !== undefined && typeof entry.fileName !== 'string') return false
+  return true
+}
+
+function isQuoteCachePendingEntry(value: unknown): value is QuoteCachePendingEntry {
+  if (!value || typeof value !== 'object') return false
+  const pending = value as Partial<QuoteCachePendingEntry>
+  return (
+    typeof pending.accountId === 'string' &&
+    typeof pending.id === 'string' &&
+    pending.id.length > 0 &&
+    isQuoteCacheEntry(pending.entry)
+  )
+}
+
+function pruneQuoteCache(cache: QuoteCache, now: number): QuoteCache {
+  const kept: Array<[string, QuoteCacheEntry]> = []
+  for (const [id, entry] of Object.entries(cache)) {
+    if (!id || !isQuoteCacheEntry(entry)) continue
+    if (now - entry.ts > QUOTE_CACHE_TTL_MS) continue
+    kept.push([id, entry])
+  }
+  kept.sort((a, b) => b[1].ts - a[1].ts)
+  const out: QuoteCache = Object.create(null) as QuoteCache
+  let count = 0
+  let totalChars = 0
+  for (const [id, entry] of kept) {
+    if (count >= QUOTE_CACHE_MAX_ENTRIES) break
+    if (totalChars + entry.text.length > QUOTE_CACHE_MAX_TOTAL_CHARS) break
+    out[id] = {
+      role: entry.role,
+      text: entry.text,
+      ts: entry.ts,
+      ...(entry.mediaKind ? { mediaKind: entry.mediaKind } : {}),
+      ...(entry.fileName ? { fileName: entry.fileName } : {})
+    }
+    count += 1
+    totalChars += entry.text.length
+  }
+  return out
+}
+
+function readAccountIdForCache(accountPath: string): { ok: boolean; accountId: string } {
+  let rawText: string
+  try {
+    rawText = fs.readFileSync(accountPath, 'utf-8')
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { ok: true, accountId: '' }
+    return { ok: false, accountId: '' }
+  }
+  try {
+    const parsed = JSON.parse(rawText) as { accountId?: unknown } | null
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: false, accountId: '' }
+    }
+    return { ok: true, accountId: typeof parsed.accountId === 'string' ? parsed.accountId : '' }
+  } catch {
+    return { ok: false, accountId: '' }
+  }
+}
+
+function readQuoteCacheForMerge(filePath: string): { ok: boolean; cache: QuoteCache } {
+  let rawText: string
+  try {
+    rawText = fs.readFileSync(filePath, 'utf-8')
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === 'ENOENT') return { ok: true, cache: Object.create(null) as QuoteCache }
+    // Transient read error: skip this merge rather than overwriting history with an empty cache.
+    return { ok: false, cache: Object.create(null) as QuoteCache }
+  }
+  try {
+    const parsed = JSON.parse(rawText) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('invalid quote cache shape')
+    }
+    return { ok: true, cache: parsed as QuoteCache }
+  } catch {
+    // Corrupt cache: preserve the bytes for manual recovery and continue with a fresh cache.
+    try {
+      fs.renameSync(
+        filePath,
+        `${filePath}.corrupt-${Date.now()}-${process.pid}-${Math.random().toString(16).slice(2, 8)}`
+      )
+      return { ok: true, cache: Object.create(null) as QuoteCache }
+    } catch {
+      return { ok: false, cache: Object.create(null) as QuoteCache }
+    }
+  }
+}
 
 export function resolveDefaultStateDir(): string {
   if (process.env.ORCA_WEIXIN_STATE_DIR?.trim()) {
@@ -89,7 +224,12 @@ export class StateStore {
   }
 
   saveAccount(account: AccountRecord): void {
+    const previous = this.getAccount()
+    // Same account re-login (new savedAt/token) keeps the 30-day quote cache; only an
+    // accountId change or first bind clears old chat text.
+    const changed = accountIdOf(previous) !== accountIdOf(account)
     this.writeJsonSecure('account.json', account)
+    if (changed) this.clearQuoteCache()
   }
 
   clearAccount(): void {
@@ -99,6 +239,27 @@ export class StateStore {
     this.deleteFile('typing-tickets.json')
     this.deleteFile('typing-active.json')
     this.deleteFile('pending-reqs.json')
+    this.clearQuoteCache()
+  }
+
+  /** Remove cached chat text, corrupt/tmp leftovers, and undrained CLI pending files. */
+  clearQuoteCache(): void {
+    this.deleteFile(QUOTE_CACHE_FILE)
+    try {
+      for (const name of fs.readdirSync(this.dir)) {
+        if (
+          name.startsWith(`${QUOTE_CACHE_FILE}.corrupt-`) ||
+          name.startsWith(`${QUOTE_CACHE_FILE}.tmp-`)
+        ) {
+          try {
+            fs.unlinkSync(path.join(this.dir, name))
+          } catch {}
+        }
+      }
+    } catch {}
+    try {
+      fs.rmSync(this.filePath(QUOTE_CACHE_PENDING_DIR), { recursive: true, force: true })
+    } catch {}
   }
 
   getConfig(): PersistedBridgeConfig {
@@ -243,6 +404,145 @@ export class StateStore {
 
   clearPendingReqs(): void {
     this.deleteFile('pending-reqs.json')
+  }
+
+  // -------------------------------------------------------------------------
+  // Local quote cache: referenced message IDs -> recent text/media summaries
+  // -------------------------------------------------------------------------
+
+  private writeMergedQuoteCache(incoming: QuoteCache): boolean {
+    const fp = this.filePath(QUOTE_CACHE_FILE)
+    const read = readQuoteCacheForMerge(fp)
+    if (!read.ok) return false
+    const merged: QuoteCache = Object.create(null) as QuoteCache
+    for (const [id, entry] of Object.entries(read.cache)) {
+      if (id && isQuoteCacheEntry(entry)) merged[id] = entry
+    }
+    for (const [id, entry] of Object.entries(incoming)) {
+      if (id && isQuoteCacheEntry(entry)) merged[id] = entry
+    }
+    const next = pruneQuoteCache(merged, Date.now())
+    try {
+      for (const name of fs.readdirSync(this.dir)) {
+        if (name.startsWith(`${QUOTE_CACHE_FILE}.tmp-`)) {
+          try {
+            fs.unlinkSync(path.join(this.dir, name))
+          } catch {}
+        }
+      }
+    } catch {}
+    const tmp = `${fp}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(next), { encoding: 'utf-8', mode: 0o600 })
+      fs.renameSync(tmp, fp)
+      try {
+        fs.chmodSync(fp, 0o600)
+      } catch {}
+      return true
+    } catch {
+      try {
+        fs.unlinkSync(tmp)
+      } catch {}
+      return false
+    }
+  }
+
+  /**
+   * Consume CLI pending files (quote-cache-pending/*.json) as the plugin's single writer.
+   * Entries bound to another account are discarded; matching entries are merged into
+   * quote-cache.json and their pending files are unlinked only after a successful write.
+   */
+  private drainQuoteCachePending(): void {
+    const pendingDir = this.filePath(QUOTE_CACHE_PENDING_DIR)
+    let names: string[]
+    try {
+      names = fs.readdirSync(pendingDir)
+    } catch {
+      return
+    }
+    const account = readAccountIdForCache(this.filePath('account.json'))
+    if (!account.ok) return
+    const currentAccountId = account.accountId
+    const incoming: QuoteCache = Object.create(null) as QuoteCache
+    const consumed: string[] = []
+    for (const name of names.sort()) {
+      if (name.startsWith('.') || !name.endsWith('.json')) continue
+      const filePath = path.join(pendingDir, name)
+      let rawText: string
+      try {
+        rawText = fs.readFileSync(filePath, 'utf-8')
+      } catch {
+        continue
+      }
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(rawText)
+      } catch {
+        parsed = null
+      }
+      if (!isQuoteCachePendingEntry(parsed)) {
+        try {
+          fs.unlinkSync(filePath)
+        } catch {}
+        continue
+      }
+      if (!currentAccountId || parsed.accountId !== currentAccountId) {
+        try {
+          fs.unlinkSync(filePath)
+        } catch {}
+        continue
+      }
+      incoming[parsed.id] = parsed.entry
+      consumed.push(filePath)
+    }
+    if (consumed.length === 0) return
+    if (!this.writeMergedQuoteCache(incoming)) return
+    for (const filePath of consumed) {
+      try {
+        fs.unlinkSync(filePath)
+      } catch {}
+    }
+  }
+
+  getQuoteCacheEntry(id: string): QuoteCacheEntry | null {
+    const key = typeof id === 'string' ? id.trim() : ''
+    if (!key) return null
+    this.drainQuoteCachePending()
+    const raw = this.readJson<QuoteCache>(QUOTE_CACHE_FILE, {})
+    const cache = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+    if (!Object.prototype.hasOwnProperty.call(cache, key)) return null
+    const entry = cache[key]
+    if (!isQuoteCacheEntry(entry)) return null
+    if (Date.now() - entry.ts > QUOTE_CACHE_TTL_MS) return null
+    return entry
+  }
+
+  getQuoteCache(): QuoteCache {
+    this.drainQuoteCachePending()
+    const raw = this.readJson<QuoteCache>(QUOTE_CACHE_FILE, {})
+    const cache = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+    return pruneQuoteCache(cache, Date.now())
+  }
+
+  /**
+   * Plugin-side cache write (single writer). CLI sends arrive via quote-cache-pending/.
+   * When options.accountId is supplied, reject stale writes after logout/account switch.
+   */
+  mergeQuoteCacheEntries(entries: QuoteCache, options?: { accountId?: string }): void {
+    if (!entries || typeof entries !== 'object') return
+    const requestedAccountId = options?.accountId
+    if (options && !requestedAccountId) return
+    if (requestedAccountId) {
+      const account = readAccountIdForCache(this.filePath('account.json'))
+      if (!account.ok || !account.accountId || account.accountId !== requestedAccountId) return
+    }
+    const incoming: QuoteCache = Object.create(null) as QuoteCache
+    for (const [id, entry] of Object.entries(entries)) {
+      if (id && isQuoteCacheEntry(entry)) incoming[id] = entry
+    }
+    if (Object.keys(incoming).length === 0) return
+    this.drainQuoteCachePending()
+    this.writeMergedQuoteCache(incoming)
   }
 
   getActivity(limit = 20): ActivityEntry[] {

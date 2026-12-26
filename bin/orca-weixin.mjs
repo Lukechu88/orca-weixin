@@ -35,6 +35,8 @@ const TYPING_TICKETS_FILE = path.join(STATE_DIR, "typing-tickets.json");
 const DELIVERED_REQS_FILE = path.join(STATE_DIR, "delivered-reqs.json");
 const PENDING_REQS_FILE = path.join(STATE_DIR, "pending-reqs.json");
 const ACTIVITY_FILE = path.join(STATE_DIR, "activity.json");
+const QUOTE_CACHE_FILE = path.join(STATE_DIR, "quote-cache.json");
+const QUOTE_CACHE_PENDING_DIR = path.join(STATE_DIR, "quote-cache-pending");
 
 const UploadMediaType = { IMAGE: 1, VIDEO: 2, FILE: 3 };
 const MessageType = { BOT: 2 };
@@ -109,6 +111,33 @@ function writeJsonSecure(filePath, data) {
   try {
     fs.chmodSync(filePath, 0o600);
   } catch {}
+}
+
+function enqueueQuoteCacheEntry(id, entry, accountId) {
+  const key = typeof id === "string" ? id.trim() : String(id ?? "").trim();
+  if (!key || typeof accountId !== "string" || !accountId) return;
+  try {
+    fs.mkdirSync(QUOTE_CACHE_PENDING_DIR, { recursive: true, mode: 0o700 });
+    const stamp = `${Date.now()}-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+    const tmp = path.join(QUOTE_CACHE_PENDING_DIR, `.tmp-${stamp}.json`);
+    const final = path.join(QUOTE_CACHE_PENDING_DIR, `${stamp}.json`);
+    fs.writeFileSync(tmp, JSON.stringify({ accountId, id: key, entry }), {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmp, final);
+  } catch {}
+}
+
+function cacheSingleQuoteEntry(id, entry, accountId) {
+  enqueueQuoteCacheEntry(id, entry, accountId);
+}
+
+function classifyMediaKind(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].includes(ext)) return "image";
+  if ([".mp4", ".mov", ".m4v"].includes(ext)) return "video";
+  return "file";
 }
 
 function buildBaseInfo() {
@@ -191,12 +220,13 @@ async function sendMedia(baseUrl, cdnBaseUrl, token, to, filePath, contextToken)
   const aeskey = crypto.randomBytes(16);
   const aeskeyHex = aeskey.toString("hex");
 
-  const ext = path.extname(filePath).toLowerCase();
-  const mediaType = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].includes(ext)
-    ? UploadMediaType.IMAGE
-    : [".mp4", ".mov", ".m4v"].includes(ext)
-      ? UploadMediaType.VIDEO
-      : UploadMediaType.FILE;
+  const mediaKind = classifyMediaKind(filePath);
+  const mediaType =
+    mediaKind === "image"
+      ? UploadMediaType.IMAGE
+      : mediaKind === "video"
+        ? UploadMediaType.VIDEO
+        : UploadMediaType.FILE;
 
   const uploadResp = JSON.parse(
     await apiPost(
@@ -308,23 +338,48 @@ async function cmdSend(args) {
   const baseUrl = account.baseUrl || DEFAULT_BASE_URL;
   const cdnBaseUrl = account.cdnBaseUrl || DEFAULT_CDN_BASE_URL;
   const contextToken = contextTokens[to];
+  const accountId = typeof account.accountId === "string" ? account.accountId : "";
 
   if (text.trim()) {
     for (const chunk of splitLongText(text.trim())) {
       if (!chunk) continue;
-      await sendItem(
+      const sent = await sendItem(
         baseUrl,
         account.botToken,
         to,
         { type: MessageItemType.TEXT, text_item: { text: chunk } },
         contextToken,
       );
+      if (sent?.serverMessageId) {
+        cacheSingleQuoteEntry(
+          sent.serverMessageId,
+          {
+            role: "out",
+            text: chunk,
+            ts: Date.now(),
+          },
+          accountId,
+        );
+      }
     }
   }
 
   for (const fp of files) {
     if (!fp) continue;
-    await sendMedia(baseUrl, cdnBaseUrl, account.botToken, to, fp, contextToken);
+    const sent = await sendMedia(baseUrl, cdnBaseUrl, account.botToken, to, fp, contextToken);
+    if (sent?.serverMessageId) {
+      cacheSingleQuoteEntry(
+        sent.serverMessageId,
+        {
+          role: "out",
+          text: "",
+          ts: Date.now(),
+          mediaKind: classifyMediaKind(fp),
+          fileName: path.basename(fp),
+        },
+        accountId,
+      );
+    }
   }
 
   const typingTickets = readJson(TYPING_TICKETS_FILE, {});
@@ -418,12 +473,37 @@ function cmdPending() {
   );
 }
 
+function clearQuoteCacheFiles() {
+  try {
+    fs.unlinkSync(QUOTE_CACHE_FILE);
+  } catch {}
+  try {
+    const base = path.basename(QUOTE_CACHE_FILE);
+    for (const name of fs.readdirSync(STATE_DIR)) {
+      if (!name.startsWith(`${base}.corrupt-`) && !name.startsWith(`${base}.tmp-`)) continue;
+      try {
+        fs.unlinkSync(path.join(STATE_DIR, name));
+      } catch {}
+    }
+  } catch {}
+  try {
+    fs.rmSync(QUOTE_CACHE_PENDING_DIR, { recursive: true, force: true });
+  } catch {}
+}
+
 function cmdLogout() {
-  for (const f of [ACCOUNT_FILE, SYNC_BUF_FILE, CONTEXT_TOKENS_FILE, TYPING_TICKETS_FILE, PENDING_REQS_FILE]) {
+  for (const f of [
+    ACCOUNT_FILE,
+    SYNC_BUF_FILE,
+    CONTEXT_TOKENS_FILE,
+    TYPING_TICKETS_FILE,
+    PENDING_REQS_FILE,
+  ]) {
     try {
       fs.unlinkSync(f);
     } catch {}
   }
+  clearQuoteCacheFiles();
   console.log(`Cleared local WeChat ClawBot credentials in ${STATE_DIR}.`);
 }
 
