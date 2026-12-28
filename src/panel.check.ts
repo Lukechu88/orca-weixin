@@ -1,5 +1,5 @@
 import { defineCheck } from 'orca/testing'
-import type { WeixinSnapshot } from './protocol'
+import { DEFAULT_SESSION_POLICY, type WeixinSnapshot } from './protocol'
 
 const DEMO_BOTS = [
   { id: 'bot-1', name: 'WeChat-Bot', agent: 'claude' },
@@ -33,6 +33,7 @@ const UNBOUND_SNAPSHOT: WeixinSnapshot = {
   stateDir: '~/.orca-weixin',
   qr: EMPTY_QR,
   config: {
+    sessionPolicy: DEFAULT_SESSION_POLICY,
     routingMode: 'unified',
     entryBot: 'WeChat-Bot',
     defaultBot: 'WeChat-Bot',
@@ -83,7 +84,8 @@ const CONNECTED_SNAPSHOT: WeixinSnapshot = {
   stateDir: '~/.orca-weixin',
   qr: EMPTY_QR,
   config: {
-    routingMode: 'unified',
+    sessionPolicy: DEFAULT_SESSION_POLICY,
+    routingMode: 'direct',
     entryBot: 'WeChat-Bot',
     defaultBot: 'WeChat-Bot',
     autoStart: false

@@ -515,10 +515,12 @@ test('unified mode auto-creates sender terminal, filters Orca 1.4.300 fallback n
   })
 })
 
-test('direct mode resolves existing subchat ID, creates new subchat titled 微信 ClawBot when absent, and falls back on older CLI', async () => {
+test('direct mode reuses its saved ID only, never adopts a chat from a different binding by title', async () => {
   await withUnsetTerminalHandle(async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-direct-'))
     const sendCalls: string[][] = []
+    const sentTexts: string[] = []
+    const chatLookups: string[] = []
     let polls = 0
 
     const bridge = new WeixinBridgeService({
@@ -530,7 +532,8 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
               bots: [
                 { id: 'b1', name: 'BotHasSubchat', agent: 'antigravity' },
                 { id: 'b2', name: 'BotNoSubchat', agent: 'codex' },
-                { id: 'b3', name: 'BotLegacyCli', agent: 'grok' }
+                { id: 'b3', name: 'BotLegacyCli', agent: 'grok' },
+                { id: 'b4', name: 'BotLegacyFresh', agent: 'grok' }
               ]
             }
           })
@@ -542,6 +545,7 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
         }
         if (args[0] === 'bot' && args[1] === 'chats') {
           const botName = args[args.indexOf('--bot') + 1]
+          chatLookups.push(botName)
           if (botName === 'BotHasSubchat') {
             return JSON.stringify({
               result: {
@@ -561,7 +565,12 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
               }
             })
           }
-          throw new Error('Unknown command: bot chats')
+          // Shape produced by defaultRunOrca when a JSON-mode CLI exits nonzero.
+          throw Object.assign(new Error('orca bot chats --bot 失败: {'), {
+            orcaStatus: 1,
+            orcaStdout: JSON.stringify({ ok: false, error: { code: 'invalid_argument', message: 'Unknown command: bot chats' } }),
+            orcaStderr: ''
+          })
         }
         if (args[0] === 'orchestration' && args[1] === 'send') {
           sendCalls.push(args)
@@ -572,7 +581,7 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
         }
         throw new Error(`Unexpected orca command: ${args.join(' ')}`)
       },
-      async fetchFn(url) {
+      async fetchFn(url, init) {
         if (String(url).endsWith('/getupdates')) {
           return Response.json({
             msgs:
@@ -598,10 +607,42 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
                       message_type: 1,
                       context_token: 'ctx-d3',
                       item_list: [{ type: 1, text_item: { text: '@BotLegacyCli 兼容测试' } }]
+                    },
+                    {
+                      message_id: 'd4',
+                      from_user_id: 'owner',
+                      message_type: 1,
+                      context_token: 'ctx-d4',
+                      item_list: [{ type: 1, text_item: { text: '@BotLegacyCli 再发一条' } }]
+                    },
+                    {
+                      message_id: 'd4-fresh',
+                      from_user_id: 'owner',
+                      message_type: 1,
+                      context_token: 'ctx-d4-fresh',
+                      item_list: [{ type: 1, text_item: { text: '@BotLegacyFresh 首条消息' } }]
+                    },
+                    {
+                      message_id: 'd5',
+                      from_user_id: 'owner',
+                      message_type: 1,
+                      context_token: 'ctx-d5',
+                      item_list: [{ type: 1, text_item: { text: '@BotLegacyCli /new 不应转发' } }]
+                    },
+                    {
+                      message_id: 'd6',
+                      from_user_id: 'owner',
+                      message_type: 1,
+                      context_token: 'ctx-d6',
+                      item_list: [{ type: 1, text_item: { text: '@BotLegacyCli /status' } }]
                     }
                   ]
                 : []
           })
+        }
+        if (String(url).endsWith('/sendmessage')) {
+          const { msg } = JSON.parse(String(init?.body))
+          sentTexts.push(msg.item_list[0].text_item.text)
         }
         return Response.json({ ret: 0 })
       }
@@ -617,28 +658,140 @@ test('direct mode resolves existing subchat ID, creates new subchat titled 微�
         savedAt: ''
       })
       bridge.store.saveConfig({ routingMode: 'direct', defaultBot: 'BotHasSubchat' })
+      bridge.store.writeJsonSecure('sessions.json', {
+        [JSON.stringify(['acc-2', 'owner', 'b1'])]: {
+          current: { id: 'older-sub', title: '微信 ClawBot', count: 1, lastSent: Date.now() }
+        },
+        [JSON.stringify(['acc-2', 'owner', 'b3'])]: {
+          current: { id: 'legacy-saved', title: 'keep', count: 7, lastSent: 123 }
+        }
+      })
 
       await bridge.start()
       const deadline = Date.now() + 2500
-      while (sendCalls.length < 3 && Date.now() < deadline) {
+      while ((sendCalls.length < 5 || sentTexts.length < 2) && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 20))
       }
 
-      assert.equal(sendCalls.length, 3)
+      assert.equal(sendCalls.length, 5)
+      assert.deepEqual(chatLookups, ['BotHasSubchat', 'BotNoSubchat', 'BotLegacyCli', 'BotLegacyCli', 'BotLegacyFresh', 'BotLegacyCli', 'BotLegacyCli'])
 
-      // 1. Existing open subchat -> uses most recent open chat ID, preserves user subject
+      // Delayed replies on another chat must not steal the next message.
       assert.equal(sendCalls[0][sendCalls[0].indexOf('--to') + 1], 'bot:BotHasSubchat')
-      assert.equal(sendCalls[0][sendCalls[0].indexOf('--chat') + 1], 'active-sub')
+      assert.equal(sendCalls[0][sendCalls[0].indexOf('--chat') + 1], 'older-sub')
       assert.match(sendCalls[0][sendCalls[0].indexOf('--subject') + 1], /你好/)
 
-      // 2. Absent subchat -> uses --chat new with --subject "微信 ClawBot"
+      // Each new bot gets a dedicated chat after a successful chat listing.
       assert.equal(sendCalls[1][sendCalls[1].indexOf('--to') + 1], 'bot:BotNoSubchat')
       assert.equal(sendCalls[1][sendCalls[1].indexOf('--chat') + 1], 'new')
-      assert.equal(sendCalls[1][sendCalls[1].indexOf('--subject') + 1], '微信 ClawBot')
+      assert.match(sendCalls[1][sendCalls[1].indexOf('--subject') + 1], /^微信 ClawBot/)
 
-      // 3. Legacy CLI without `bot chats` -> falls back to literal title
       assert.equal(sendCalls[2][sendCalls[2].indexOf('--to') + 1], 'bot:BotLegacyCli')
       assert.equal(sendCalls[2][sendCalls[2].indexOf('--chat') + 1], '微信 ClawBot')
+      assert.equal(sendCalls[3][sendCalls[3].indexOf('--to') + 1], 'bot:BotLegacyCli')
+      assert.equal(sendCalls[3][sendCalls[3].indexOf('--chat') + 1], '微信 ClawBot')
+      assert.equal(sendCalls[4][sendCalls[4].indexOf('--to') + 1], 'bot:BotLegacyFresh')
+      assert.equal(sendCalls[4][sendCalls[4].indexOf('--chat') + 1], '微信 ClawBot')
+      assert.equal(sentTexts.length, 2)
+      assert.ok(sentTexts.every(text => /不支持会话指令/.test(text)))
+      const sessions = bridge.store.readJson<Record<string, unknown>>('sessions.json', {})
+      assert.deepEqual(sessions[JSON.stringify(['acc-2', 'owner', 'b3'])], {
+        current: { id: 'legacy-saved', title: 'keep', count: 7, lastSent: 123 }
+      })
+      assert.equal(sessions[JSON.stringify(['acc-2', 'owner', 'b4'])], undefined)
+    } finally {
+      await bridge.dispose()
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+test('direct mode does not downgrade temporary chat lookup failures or invalid responses to legacy', async () => {
+  await withUnsetTerminalHandle(async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'weixin-direct-errors-'))
+    const sentTexts: string[] = []
+    const sendCalls: string[][] = []
+    const originalSessions = { sentinel: { current: { id: 'saved', title: 'saved', count: 1, lastSent: 1 } } }
+    let polls = 0
+    let lookups = 0
+    const bridge = new WeixinBridgeService({
+      stateDir: root,
+      runOrca(args) {
+        if (args[0] === 'bot' && args[1] === 'list') {
+          return JSON.stringify({ result: { bots: [{ id: 'b1', name: 'Entry' }] } })
+        }
+        if (args[0] === 'bot' && args[1] === 'chats') {
+          lookups++
+          if (lookups === 1) {
+            throw Object.assign(new Error('timeout'), {
+              orcaCode: 'ETIMEDOUT',
+              orcaStatus: null,
+              orcaStdout: JSON.stringify({ ok: false, error: { code: 'invalid_argument', message: 'Unknown command: bot chats' } })
+            })
+          }
+          if (lookups === 2) return 'not json'
+          if (lookups === 3) return JSON.stringify({ result: { chats: null } })
+          if (lookups === 4) return JSON.stringify({ result: { chats: [{ id: '   ', title: 'bad' }] } })
+          if (lookups === 5) return JSON.stringify({ ok: false, result: { chats: [] } })
+          throw Object.assign(new Error('other command failed'), {
+            orcaStatus: 1,
+            orcaStdout: JSON.stringify({ ok: false, error: { code: 'invalid_argument', message: 'Unknown command: bot list' } })
+          })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'send') {
+          sendCalls.push(args)
+          return JSON.stringify({ result: { messageId: 'unexpected' } })
+        }
+        if (args[0] === 'terminal' && args[1] === 'list') {
+          return JSON.stringify({ result: { terminals: [] } })
+        }
+        if (args[0] === 'orchestration' && args[1] === 'inbox') {
+          return JSON.stringify({ result: { messages: [] } })
+        }
+        throw new Error(`Unexpected orca command: ${args.join(' ')}`)
+      },
+      async fetchFn(url, init) {
+        if (String(url).endsWith('/getupdates')) {
+          return Response.json({
+            msgs: polls++ === 0
+              ? ['first', 'second', '/new', 'fourth', 'fifth', 'sixth'].map((text, index) => ({
+                  message_id: `failure-${index}`,
+                  from_user_id: 'owner',
+                  message_type: 1,
+                  context_token: `ctx-${index}`,
+                  item_list: [{ type: 1, text_item: { text } }]
+                }))
+              : []
+          })
+        }
+        if (String(url).endsWith('/sendmessage')) {
+          const { msg } = JSON.parse(String(init?.body))
+          sentTexts.push(msg.item_list[0].text_item.text)
+        }
+        return Response.json({ ret: 0 })
+      }
+    })
+    try {
+      bridge.store.saveAccount({
+        accountId: 'acc-errors',
+        botToken: 'tok-errors',
+        ownerUserId: 'owner',
+        baseUrl: 'https://example.invalid',
+        cdnBaseUrl: '',
+        savedAt: ''
+      })
+      bridge.store.saveConfig({ routingMode: 'direct', defaultBot: 'Entry' })
+      bridge.store.writeJsonSecure('sessions.json', originalSessions)
+      await bridge.start()
+      const deadline = Date.now() + 2500
+      while (sentTexts.length < 6 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.equal(lookups, 6)
+      assert.equal(sentTexts.length, 6)
+      assert.ok(sentTexts.every(text => /无法确认.*未转发消息/.test(text)))
+      assert.equal(sendCalls.length, 0)
+      assert.deepEqual(bridge.store.readJson('sessions.json', {}), originalSessions)
     } finally {
       await bridge.dispose()
       fs.rmSync(root, { recursive: true, force: true })

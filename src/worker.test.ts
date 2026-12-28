@@ -117,6 +117,14 @@ test('worker answers snapshot, config updates, QR generation with verify code, a
     })
     assert.equal(updated.config.routingMode, 'direct')
     assert.equal(updated.config.defaultBot, 'Codex')
+    assert.deepEqual(updated.config.sessionPolicy, {
+      idleMinutes: 60, maxMessages: 30, dailyResetHour: 4, allowManualReset: true
+    })
+    await worker.request('weixin.config.update', { sessionPolicy: { idleMinutes: 0 } })
+    await worker.request('weixin.config.update', { sessionPolicy: { dailyResetHour: 24, maxMessages: 10 } })
+    assert.deepEqual((await worker.request('weixin.snapshot')).config.sessionPolicy, {
+      idleMinutes: 0, maxMessages: 10, dailyResetHour: 4, allowManualReset: true
+    })
 
     // Start QR login
     const qrSnap = await worker.request('weixin.qr.generate')

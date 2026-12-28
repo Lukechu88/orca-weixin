@@ -139,6 +139,15 @@ function buildBotOptions(snap: WeixinSnapshot, current: string): { value: string
   return options
 }
 
+function sessionLimitOptions(values: number[], current: number, unit: string) {
+  return [...new Set([0, ...values, current])]
+    .sort((a, b) => a - b)
+    .map((value) => ({
+      value: String(value),
+      label: value === 0 ? '关闭' : `${value} ${unit}`
+    }))
+}
+
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('weixin.state', (next) => {
@@ -191,6 +200,7 @@ export default function Panel() {
   const isBusy = busy !== null
   const entryBotOptions = buildBotOptions(snap, snap.config.entryBot)
   const defaultBotOptions = buildBotOptions(snap, snap.config.defaultBot)
+  const sessionPolicy = snap.config.sessionPolicy
 
   const handleGenerateQr = () => {
     set(confirmLogoutAtom, false)
@@ -247,6 +257,12 @@ export default function Panel() {
 
   const handleAutoStartChange = (autoStart: boolean) => {
     void runAction('config', () => plugin.request('weixin.config.update', { autoStart }))
+  }
+
+  const handleSessionPolicyChange = (
+    sessionPolicy: Partial<WeixinSnapshot['config']['sessionPolicy']>
+  ) => {
+    void runAction('config', () => plugin.request('weixin.config.update', { sessionPolicy }))
   }
 
   const handleClearActivity = () => {
@@ -592,6 +608,73 @@ export default function Panel() {
             disabled={isBusy}
             onChange={handleDefaultBotChange}
           />
+
+          <Separator />
+
+          {snap.config.routingMode === 'direct' ? (
+            <Stack gap="xs">
+              <Heading level={3}>直达会话策略</Heading>
+              <Text muted size="xs">
+                按目标 Bot 分别管理会话。换新只影响后续消息，不会中断旧任务。
+              </Text>
+              <Select
+                label="空闲多久后换新"
+                value={String(sessionPolicy.idleMinutes)}
+                options={sessionLimitOptions(
+                  [15, 30, 60, 120, 240, 480, 1440],
+                  sessionPolicy.idleMinutes,
+                  '分钟'
+                )}
+                disabled={isBusy}
+                onChange={(value) => handleSessionPolicyChange({ idleMinutes: Number(value) })}
+              />
+              <Select
+                label="每个会话消息上限"
+                value={String(sessionPolicy.maxMessages)}
+                options={sessionLimitOptions(
+                  [10, 20, 30, 50, 100, 200],
+                  sessionPolicy.maxMessages,
+                  '条'
+                )}
+                disabled={isBusy}
+                onChange={(value) => handleSessionPolicyChange({ maxMessages: Number(value) })}
+              />
+              <Text muted size="xs">
+                只计算微信发给 Bot 的消息；达到上限后，下一条消息才换新会话。
+              </Text>
+              <Select
+                label="每日换新时间（本地）"
+                value={String(sessionPolicy.dailyResetHour)}
+                options={[
+                  { value: '-1', label: '关闭' },
+                  ...Array.from({ length: 24 }, (_, hour) => ({
+                    value: String(hour),
+                    label: `${String(hour).padStart(2, '0')}:00`
+                  }))
+                ]}
+                disabled={isBusy}
+                onChange={(value) => handleSessionPolicyChange({ dailyResetHour: Number(value) })}
+              />
+              <Select
+                label="手动切换会话"
+                value={String(sessionPolicy.allowManualReset)}
+                options={[
+                  { value: 'true', label: '允许' },
+                  { value: 'false', label: '关闭' }
+                ]}
+                disabled={isBusy}
+                onChange={(value) => handleSessionPolicyChange({ allowManualReset: value === 'true' })}
+              />
+              <Text muted size="xs">
+                允许手动切换时：<Code>/new [内容]</Code> 新开会话 · <Code>/continue [内容]</Code>{' '}
+                继续会话；<Code>/status</Code> 查看会话状态。
+              </Text>
+            </Stack>
+          ) : (
+            <Text muted size="xs">
+              会话策略仅适用于直达模式；请先将上方消息路由模式切换为「直达各 Bot 子会话模式」。
+            </Text>
+          )}
 
           <Switch
             label="插件启动时自动开始监听"
