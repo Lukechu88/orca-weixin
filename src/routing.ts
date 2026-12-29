@@ -144,6 +144,16 @@ export function formatAgentsListReply(opts: {
     '',
     '用法：',
     '• 单条指定：@codex 问题 / @grok 问题 / @antigravity 问题 / @clawbot 问题',
-    '• 切换默认：/use clawbot 或 /use codex 或 /use grok'
+    '• 切换默认：/use clawbot 或 /use codex 或 /use grok',
+    ...(routingMode === 'direct' ? ['• 会话：/status 查看，/new 换新，/continue 续接'] : [])
   ].join('\n')
+}
+
+export function parseSessionCommand(text: string) {
+  const match = /^\/(new|continue|status)(?:\s+([\s\S]*))?$/i.exec(text.trim())
+  if (!match) return null
+  return {
+    name: match[1].toLowerCase() as 'new' | 'continue' | 'status',
+    body: (match[2] ?? '').trim()
+  }
 }

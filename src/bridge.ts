@@ -39,10 +39,12 @@ import {
   formatAgentsListReply,
   maskUserId,
   parseAgentRouting,
+  parseSessionCommand,
   resolveBotName,
   resolveDefaultBotName,
   resolveEntryBotName
 } from './routing'
+import { planSession, type ChatRow, type SessionDispatch } from './sessions'
 import {
   StateStore,
   type AccountRecord,
@@ -58,7 +60,6 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..')
 const DEFAULT_ASSETS_DIR = path.join(PLUGIN_ROOT, 'assets')
 const DEFAULT_CLI_PATH = path.join(PLUGIN_ROOT, 'bin', 'orca-weixin.mjs')
 
-const DIRECT_SUBCHAT_TITLE = '微信 ClawBot'
 const BRIDGE_TERMINAL_TITLE = 'WeChat Bridge'
 
 function quoteMediaKindForItem(item: WeixinMessageItem | undefined): QuoteMediaKind | undefined {
@@ -321,6 +322,25 @@ function toOrcaCliError(err: unknown, args: string[]): Error {
   wrapped.orcaSignal = e?.signal ?? null
   wrapped.orcaCode = e?.code
   return wrapped
+}
+
+// `defaultRunOrca` preserves the CLI's JSON error in stdout (and stderr separately).
+// Only an explicit unknown-command diagnosis is evidence of an older CLI.
+function isUnsupportedBotChats(err: unknown): boolean {
+  const e = err as { orcaStdout?: string; orcaStderr?: string; orcaStatus?: number | null; orcaCode?: string; orcaSignal?: string | null; message?: string }
+  if (e?.orcaCode || e?.orcaSignal || e?.orcaStatus === 0) return false
+  const isUnknown = (message: unknown) =>
+    typeof message === 'string' && /^Unknown command:\s*bot chats\s*$/i.test(message.trim())
+  for (const text of [e?.orcaStdout, e?.orcaStderr]) {
+    if (!text) continue
+    try {
+      const parsed = JSON.parse(text)
+      if (parsed?.ok === false && parsed?.error?.code === 'invalid_argument' && isUnknown(parsed.error.message)) return true
+    } catch {
+      if (isUnknown(text)) return true
+    }
+  }
+  return isUnknown(e?.message)
 }
 
 /** Turn a failed `orca` CLI call into a sentence a WeChat user can act on. */
@@ -749,6 +769,7 @@ export class WeixinBridgeService {
       stateDir: this.store.dir,
       qr: { ...this.qr },
       config: {
+        sessionPolicy: cfg.sessionPolicy,
         routingMode: cfg.routingMode,
         entryBot,
         defaultBot,
@@ -1342,42 +1363,20 @@ export class WeixinBridgeService {
   // Dispatch to Orca
   // -------------------------------------------------------------------------
 
-  /**
-   * Resolve the `--chat` argument for `direct` mode on a target bot.
-   * Orca 1.4.300+ accepts `<chat_id>` or `new` (titled from `--subject`) rather than a title string.
-   * Reuse an existing open subchat titled `微信 ClawBot` when present; otherwise pass `new` with
-   * `--subject "微信 ClawBot"` so Orca creates one automatically. Falls back to the literal title
-   * if `orca bot chats` is unavailable on older Orca builds.
-   */
-  private resolveDirectChatTarget(targetBot: string): { chatArg: string; isNew: boolean } {
+  private listChats(bot: string): ChatRow[] | null {
+    let raw: string
     try {
-      const raw = this.runOrca(['bot', 'chats', '--bot', targetBot, '--json'], { timeoutMs: 8_000 })
-      const parsed = JSON.parse(raw) as {
-        result?: { chats?: Record<string, unknown>[] }
-        chats?: Record<string, unknown>[]
-      }
-      const chats = parsed?.result?.chats ?? parsed?.chats
-      if (Array.isArray(chats)) {
-        const matching = chats
-          .filter(
-            (c) =>
-              c &&
-              typeof c.id === 'string' &&
-              c.id.trim() !== '' &&
-              c.closed !== true &&
-              String(c.title ?? '') === DIRECT_SUBCHAT_TITLE
-          )
-          .sort((a, b) => Number(b.lastActivityAt ?? 0) - Number(a.lastActivityAt ?? 0))
-        if (matching.length > 0) {
-          return { chatArg: String(matching[0].id), isNew: false }
-        }
-        return { chatArg: 'new', isNew: true }
-      }
+      raw = this.runOrca(['bot', 'chats', '--bot', bot, '--json'], { timeoutMs: 8_000 })
     } catch (err) {
-      this.writeErrorLog('botChats', err, { targetBot })
-      this.log(`bot chats lookup skipped for ${targetBot}: ${describeOrcaFailure(err, { bot: targetBot })}`)
+      if (isUnsupportedBotChats(err)) return null
+      throw err
     }
-    return { chatArg: DIRECT_SUBCHAT_TITLE, isNew: false }
+    const parsed = JSON.parse(raw)
+    const chats = parsed?.result?.chats ?? parsed?.chats
+    if (parsed?.ok === false || !Array.isArray(chats) || chats.some((chat) =>
+      !chat || typeof chat !== 'object' || Array.isArray(chat) || typeof chat.id !== 'string' || !chat.id.trim()
+    )) throw new Error('无法读取 Orca 会话列表')
+    return chats
   }
 
   private dispatchToOrca(opts: {
@@ -1385,9 +1384,9 @@ export class WeixinBridgeService {
     entryBot: string
     bodyFilePath: string
     subject: string
-    routingMode: 'unified' | 'direct'
+    session?: SessionDispatch
   }): { isDirectEntry: boolean; requestId: string | null } {
-    const { targetBot, entryBot, bodyFilePath, subject, routingMode } = opts
+    const { targetBot, entryBot, bodyFilePath, subject, session } = opts
     const fromArgs = process.env.ORCA_TERMINAL_HANDLE?.trim()
       ? []
       : ['--from', this.requireSenderHandle()]
@@ -1395,9 +1394,8 @@ export class WeixinBridgeService {
     let args: string[]
     let isDirectEntry: boolean
 
-    if (routingMode === 'direct') {
+    if (session) {
       isDirectEntry = true
-      const { chatArg, isNew } = this.resolveDirectChatTarget(targetBot)
       args = [
         'orchestration',
         'send',
@@ -1405,11 +1403,11 @@ export class WeixinBridgeService {
         '--to',
         `bot:${targetBot}`,
         '--chat',
-        chatArg,
+        session.chatArg,
         '--type',
         'question',
         '--subject',
-        isNew ? DIRECT_SUBCHAT_TITLE : subject,
+        session.subject ?? subject,
         '--body-file',
         bodyFilePath,
         '--json'
@@ -1444,6 +1442,14 @@ export class WeixinBridgeService {
     } catch {
       const idMatch = rawSend.match(/messageId=(msg_[A-Za-z0-9_]+)/)
       requestId = idMatch?.[1] || null
+    }
+    if (session && requestId) {
+      try {
+        session.accepted()
+      } catch (err) {
+        // The send succeeded. Keep tracking its reply even if the local disk is full.
+        this.writeErrorLog('saveSession', err, { targetBot })
+      }
     }
     return { isDirectEntry, requestId }
   }
@@ -1654,7 +1660,45 @@ export class WeixinBridgeService {
             this.emit()
             continue
           }
-          const effectiveText = routeInfo.cleanText
+          const command = parseSessionCommand(routeInfo.cleanText)
+          const effectiveText = command?.body ?? routeInfo.cleanText
+          let session: SessionDispatch | undefined
+          let localReply: string | undefined
+          if (cfg.routingMode === 'direct') {
+            try {
+              const chats = this.listChats(targetBot)
+              if (chats === null) {
+                if (command) localReply = '当前 Orca 版本不支持会话指令，请升级 Orca 后再使用。'
+                else session = { chatArg: '微信 ClawBot', accepted: () => {} }
+              } else {
+                const botId = this.bots.find(b => b.name === targetBot)?.id ?? targetBot
+                const plan = planSession({
+                  store: this.store,
+                  key: JSON.stringify([account.accountId, fromUserId, botId]),
+                  bot: targetBot,
+                  policy: cfg.sessionPolicy,
+                  command: command?.name,
+                  hasContent: Boolean(effectiveText || downloaded.length),
+                  chats,
+                  now: Date.now()
+                })
+                if ('reply' in plan) localReply = plan.reply
+                else session = plan
+              }
+            } catch (err) {
+              this.writeErrorLog('session', err, { targetBot })
+              localReply = `⚠️ 无法确认 ${targetBot} 的会话，未转发消息，请稍后重试。`
+            }
+          } else if (command) {
+            localReply = '当前为统一入口模式。请在 WeChat ClawBot 面板切换到「直达各 Bot 子会话模式」后再使用会话指令。'
+          }
+          if (localReply) {
+            await this.sendTextCached({
+              baseUrl, token, to: fromUserId, text: localReply,
+              contextToken: msg.context_token, fetchFn: this.fetchFn
+            })
+            continue
+          }
           if (!effectiveText && downloaded.length === 0) {
             await this.sendTextCached({
               baseUrl,
@@ -1748,7 +1792,7 @@ export class WeixinBridgeService {
               targetBot,
               entryBot,
               bodyFilePath: msgFile,
-              routingMode: cfg.routingMode,
+              session,
               subject: effectiveText
                 ? `微信${isDirectEntry ? '' : `(@${targetBot})`}: ${effectiveText.slice(0, 32)}`
                 : '微信附件消息'

@@ -1,5 +1,19 @@
 export type RoutingMode = 'unified' | 'direct'
 
+export interface SessionPolicy {
+  idleMinutes: number
+  maxMessages: number
+  dailyResetHour: number
+  allowManualReset: boolean
+}
+
+export const DEFAULT_SESSION_POLICY: SessionPolicy = {
+  idleMinutes: 60,
+  maxMessages: 30,
+  dailyResetHour: 4,
+  allowManualReset: true
+}
+
 export type ConnectionState =
   | 'unbound'
   | 'qr_waiting'
@@ -50,6 +64,7 @@ export interface QrViewState {
 }
 
 export interface BridgeConfigView {
+  sessionPolicy: SessionPolicy
   routingMode: RoutingMode
   entryBot: string
   defaultBot: string
@@ -73,6 +88,7 @@ export interface WeixinSnapshot {
 }
 
 export interface ConfigUpdateInput {
+  sessionPolicy?: Partial<SessionPolicy>
   routingMode?: RoutingMode
   entryBot?: string
   defaultBot?: string
@@ -102,7 +118,7 @@ declare module 'orca' {
     'weixin.qr.cancel': { output: WeixinSnapshot }
     'weixin.daemon.start': { output: WeixinSnapshot }
     'weixin.daemon.stop': { output: WeixinSnapshot }
-    'weixin.daemon.drain': { input?: { timeoutMs?: number }; output: DrainResponse }
+    'weixin.daemon.drain': { input: { timeoutMs?: number } | undefined; output: DrainResponse }
     'weixin.daemon.restart': { output: WeixinSnapshot }
     'weixin.pending': { output: { pending: PendingReplyInfo[]; pendingReqsFile: string } }
     'weixin.account.logout': { output: WeixinSnapshot }

@@ -30,6 +30,21 @@
   - 严格锁定 `allowFrom` 为扫码绑定时的微信主人 `ilink_user_id`，自动拒收其他陌生账号消息
   - 本地凭据目录 `~/.orca-weixin/` 强制 `0700` 权限，凭据文件强制 `0600` 权限
 
+### 直达模式的会话管理
+
+默认路由仍是**统一入口**。在 **Bot 路由配置 → 直达各 Bot 子会话模式** 下，插件按微信绑定和目标 Bot 分别管理会话。首次使用（包括从旧版本升级后）会新建专属会话，不接管已有同名会话或 Home Chat。
+
+默认在距上次成功投递满 **60 分钟**、已投递 **30 条**微信消息，或跨过本机时间 **04:00** 后，收到下一条消息时开新会话。三项规则可以分别调整或关闭。换新不会中断旧任务，旧会话的回复仍会转发到微信。
+
+| 微信指令 | 效果 |
+|---|---|
+| `/status` | 查看当前会话、计数、下一条消息的去向和换新规则。 |
+| `/new` | 下一条消息开新会话。也可以直接发送 `/new 帮我整理会议记录`。 |
+| `/continue` | 即将换新时保留当前会话；已换新后回到上一个仍开放的会话。可附带问题，投递成功后重新计数。 |
+| `@codex /new 检查测试` | 仅切换指定 Bot 的会话，不改变默认 Bot。 |
+
+单独发送指令不调用模型。面板可关闭手动切换，`/status` 仍可用。`~/.orca-weixin/sessions.json` 只记录会话定位信息、计数、时间和待执行的指令，不保存消息正文；重启保留，退出绑定时清除。旧版 Orca 若不支持 `orca bot chats`，普通消息仍按「微信 ClawBot」标题投递，不支持会话轮换与上述指令。
+
 ### 🔌 发送方终端与回复读取（orchestration 要求）
 
 `orca orchestration send` 必须知道「谁在发」——它要求一个在线 Orca 终端的 handle，而插件 worker 进程本身没有终端身份（直接调用会得到 `no_active_sender_terminal`）。插件按以下顺序解析发送方，并把最终 handle 记在 `~/.orca-weixin/config.json` 的 `terminalHandle`：
@@ -145,6 +160,21 @@ orca plugin install https://github.com/Lukechu88/orca-weixin --approve
 2. Click **Generate QR Code (生成微信扫码二维码)** and scan it with WeChat on your phone (enter pairing digits inline if prompted).
 3. Pick your routing mode (**Unified Entry Bot** or **Direct Sub-chats**) and select your Entry / Default bots.
 4. Message your ClawBot from WeChat — use `@codex`, `@grok`, `/use <bot>`, or `/agents` anytime!
+
+### Managing Direct sub-chats
+
+**Unified Entry Bot** remains the default. Select **Direct Sub-chats** in the routing panel to manage conversations separately for each WeChat binding and target bot. The first message, including after an upgrade from a version without session tracking, starts a dedicated chat rather than adopting an existing chat by title or using the Home Chat.
+
+The next message starts a new chat after **60 minutes** since the last successful send, **30** delivered WeChat messages, or **04:00** local time, whichever comes first. You can change or disable each rule independently. Earlier tasks keep running and their replies still reach WeChat.
+
+| WeChat command | Effect |
+|---|---|
+| `/status` | Show the current chat, message count, next destination and rotation rules. |
+| `/new` | Start fresh on the next message, or send a question immediately with `/new Summarize these notes`. |
+| `/continue` | Cancel an upcoming reset or return to the previous open chat after a switch. Optionally include a question. The count restarts on successful delivery. |
+| `@codex /new Check the tests` | Start a new chat for one bot without changing the default bot. |
+
+Standalone commands do not call a model. Disabling manual switching leaves `/status` available. `~/.orca-weixin/sessions.json` stores chat references, counts, timestamps and pending choices, not message bodies. It survives restarts and is cleared on logout. On older Orca versions without `orca bot chats`, ordinary messages still use the `微信 ClawBot` title; rotation and session commands are unavailable.
 
 ### 🛠️ Development & Verification
 

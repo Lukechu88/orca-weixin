@@ -1,7 +1,24 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { ActivityEntry, BridgeConfigView } from './protocol'
+import {
+  DEFAULT_SESSION_POLICY,
+  type ActivityEntry,
+  type BridgeConfigView,
+  type ConfigUpdateInput,
+  type SessionPolicy
+} from './protocol'
+
+function normalizePolicy(raw?: Partial<SessionPolicy>, base = DEFAULT_SESSION_POLICY): SessionPolicy {
+  const integer = (value: unknown, min: number, max: number, fallback: number) =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max ? value : fallback
+  return {
+    idleMinutes: integer(raw?.idleMinutes, 0, 525600, base.idleMinutes),
+    maxMessages: integer(raw?.maxMessages, 0, 1000000, base.maxMessages),
+    dailyResetHour: integer(raw?.dailyResetHour, -1, 23, base.dailyResetHour),
+    allowManualReset: typeof raw?.allowManualReset === 'boolean' ? raw.allowManualReset : base.allowManualReset
+  }
+}
 
 export interface AccountRecord {
   accountId: string
@@ -230,10 +247,12 @@ export class StateStore {
     const changed = accountIdOf(previous) !== accountIdOf(account)
     this.writeJsonSecure('account.json', account)
     if (changed) this.clearQuoteCache()
+    if (changed || previous?.ownerUserId !== account.ownerUserId) this.deleteFile('sessions.json')
   }
 
   clearAccount(): void {
     this.deleteFile('account.json')
+    this.deleteFile('sessions.json')
     this.deleteFile('sync-buf.json')
     this.deleteFile('context-tokens.json')
     this.deleteFile('typing-tickets.json')
@@ -266,6 +285,7 @@ export class StateStore {
     const raw = this.readJson<Partial<PersistedBridgeConfig>>('config.json', {})
     return {
       routingMode: raw.routingMode === 'direct' ? 'direct' : 'unified',
+      sessionPolicy: normalizePolicy(raw.sessionPolicy),
       entryBot: typeof raw.entryBot === 'string' ? raw.entryBot : '',
       defaultBot: typeof raw.defaultBot === 'string' ? raw.defaultBot : '',
       autoStart: Boolean(raw.autoStart),
@@ -273,10 +293,12 @@ export class StateStore {
     }
   }
 
-  saveConfig(patch: Partial<PersistedBridgeConfig>): PersistedBridgeConfig {
+  saveConfig(patch: ConfigUpdateInput & { terminalHandle?: string }): PersistedBridgeConfig {
+    const current = this.getConfig()
     const next: PersistedBridgeConfig = {
-      ...this.getConfig(),
-      ...patch
+      ...current,
+      ...patch,
+      sessionPolicy: normalizePolicy(patch.sessionPolicy, current.sessionPolicy)
     }
     this.writeJsonSecure('config.json', next)
     return next

@@ -38,7 +38,13 @@ function baseSnapshot(overrides: Partial<WeixinSnapshot> = {}): WeixinSnapshot {
       routingMode: 'unified',
       entryBot: 'WeChat-Bot',
       defaultBot: 'WeChat-Bot',
-      autoStart: false
+      autoStart: false,
+      sessionPolicy: {
+        idleMinutes: 60,
+        maxMessages: 30,
+        dailyResetHour: 4,
+        allowManualReset: true
+      }
     },
     bots: [
       { id: 'b1', name: 'WeChat-Bot', agent: 'claude' },
@@ -153,7 +159,11 @@ test('panel switches routing mode, picks bots, clears activity, and confirms log
         configCalls.push(input)
         state = {
           ...state,
-          config: { ...state.config, ...input }
+          config: {
+            ...state.config,
+            ...input,
+            sessionPolicy: { ...state.config.sessionPolicy, ...input.sessionPolicy }
+          }
         }
         return state
       },
@@ -192,6 +202,123 @@ test('panel switches routing mode, picks bots, clears activity, and confirms log
   assert.ok(view.find({ text: '未绑定微信' }))
 
   assert.ok(configCalls.length >= 1)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('panel shows session policy only in direct mode and sends single-field partial updates', async () => {
+  let state = baseSnapshot()
+  const configCalls: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'weixin.snapshot': () => state,
+      'weixin.config.update': (input) => {
+        configCalls.push(input)
+        state = {
+          ...state,
+          config: {
+            ...state.config,
+            ...input,
+            sessionPolicy: { ...state.config.sessionPolicy, ...input.sessionPolicy }
+          }
+        }
+        return state
+      }
+    }
+  })
+
+  view = await mount(panelModule, { host })
+  assert.ok(view.find({ text: /会话策略仅适用于直达模式/ }))
+  assert.equal(view.find({ label: '空闲多久后换新' }), null)
+  assert.equal(view.find({ label: '每个会话消息上限' }), null)
+  assert.equal(view.find({ label: '每日换新时间（本地）' }), null)
+  assert.equal(view.find({ label: '手动切换会话' }), null)
+
+  await view.select({ label: '消息路由模式' }, 'direct')
+  assert.ok(view.find({ text: '直达会话策略' }))
+  assert.equal(view.find({ label: '空闲多久后换新' })?.props.value, '60')
+  assert.equal(view.find({ label: '每个会话消息上限' })?.props.value, '30')
+  assert.equal(view.find({ label: '每日换新时间（本地）' })?.props.value, '4')
+  assert.equal(view.find({ label: '手动切换会话' })?.props.value, 'true')
+  assert.ok(view.find({ text: /不会中断旧任务/ }))
+  assert.ok(view.find({ text: /只计算微信发给 Bot 的消息；达到上限后，下一条消息才换新会话/ }))
+  assert.ok(view.find({ text: '/new [内容]' }))
+  assert.ok(view.find({ text: '/continue [内容]' }))
+  assert.ok(view.find({ text: '/status' }))
+
+  await view.select({ label: '空闲多久后换新' }, '120')
+  await view.select({ label: '每个会话消息上限' }, '50')
+  await view.select({ label: '每日换新时间（本地）' }, '23')
+  await view.select({ label: '手动切换会话' }, 'false')
+  assert.deepEqual(state.config.sessionPolicy, {
+    idleMinutes: 120,
+    maxMessages: 50,
+    dailyResetHour: 23,
+    allowManualReset: false
+  })
+  assert.deepEqual(configCalls, [
+    { routingMode: 'direct' },
+    { sessionPolicy: { idleMinutes: 120 } },
+    { sessionPolicy: { maxMessages: 50 } },
+    { sessionPolicy: { dailyResetHour: 23 } },
+    { sessionPolicy: { allowManualReset: false } }
+  ])
+
+  // Each automatic rule can be disabled; midnight remains distinct from disabled.
+  await view.select({ label: '空闲多久后换新' }, '0')
+  await view.select({ label: '每个会话消息上限' }, '0')
+  await view.select({ label: '每日换新时间（本地）' }, '-1')
+  assert.deepEqual(state.config.sessionPolicy, {
+    idleMinutes: 0,
+    maxMessages: 0,
+    dailyResetHour: -1,
+    allowManualReset: false
+  })
+  await view.select({ label: '每日换新时间（本地）' }, '0')
+  await view.select({ label: '手动切换会话' }, 'true')
+  assert.equal(state.config.sessionPolicy.dailyResetHour, 0)
+  assert.equal(state.config.sessionPolicy.allowManualReset, true)
+  assert.deepEqual(configCalls.slice(5), [
+    { sessionPolicy: { idleMinutes: 0 } },
+    { sessionPolicy: { maxMessages: 0 } },
+    { sessionPolicy: { dailyResetHour: -1 } },
+    { sessionPolicy: { dailyResetHour: 0 } },
+    { sessionPolicy: { allowManualReset: true } }
+  ])
+
+  await view.select({ label: '消息路由模式' }, 'unified')
+  assert.ok(view.find({ text: /会话策略仅适用于直达模式/ }))
+  assert.equal(view.find({ text: '直达会话策略' }), null)
+  assert.equal(view.find({ label: '每个会话消息上限' }), null)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('panel reflects pushed session policy, including values outside the presets', async () => {
+  const state = baseSnapshot()
+  state.config.routingMode = 'direct'
+  const host = mockHost({ requests: { 'weixin.snapshot': () => state } })
+  view = await mount(panelModule, { host })
+
+  const sessionPolicy = {
+    idleMinutes: 45,
+    maxMessages: 75,
+    dailyResetHour: -1,
+    allowManualReset: false
+  }
+  await view.post('weixin.state', {
+    ...state,
+    config: { ...state.config, sessionPolicy }
+  })
+
+  const idle = view.find({ label: '空闲多久后换新' })
+  const messages = view.find({ label: '每个会话消息上限' })
+  assert.equal(idle?.props.value, '45')
+  assert.equal(messages?.props.value, '75')
+  assert.ok((idle?.props.options as { value: string }[]).some((option) => option.value === '45'))
+  assert.ok((messages?.props.options as { value: string }[]).some((option) => option.value === '75'))
+  assert.equal(view.find({ label: '每日换新时间（本地）' })?.props.value, '-1')
+  assert.equal(view.find({ label: '手动切换会话' })?.props.value, 'false')
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
 })
